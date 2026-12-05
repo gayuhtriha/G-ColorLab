@@ -273,28 +273,37 @@ class OpticalAiService {
         cameraLabel: String,
         localStatsSummary: String
     ): DistilledSourceAiResult {
-        val safeSamples = sampleBitmaps.take(4).map { downscaleForAiPayload(it, 640) }
-        val prompt = content {
-            safeSamples.forEach { image(it) }
-            text(
-                """
-                Anda adalah Principal Optical Color Scientist. Analisis fisika citra murni dari sampel foto ini ('$cameraLabel') tanpa asumsi stereotip merek.
-                Data pengukuran fisik Oklab & MTF lokal: $localStatsSummary.
-                Ukur karakter pemrosesan ISP secara objektif:
-                1. Rasio ringing halo 1-2px di tepi kontras tinggi (haloOvershootSeverity) vs tekstur asli.
-                2. Defisit mikro-varians / penghalusan cat air di area bayangan & midtone rata (microVarianceDeficit).
-                3. Bias pencerahan/pemutihan kulit buatan (skinBiasDeltaL) dan pergeseran saturasi kulit (skinBiasDeltaChroma) pada koridor Oklab ~52°.
-                4. Bias saturasi & hue 12-pita spektral (setiap 30° dari 0° hingga 330°; pisahkan merah vermilion 30° dari kulit manusia 60° dan kuning amber 90°).
-                """.trimIndent()
-            )
-        }
-
-        val jsonStr = runWithFallback(primarySourceModel, fallbackSourceModel) { model ->
-            val buf = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buf.append(chunk.text.orEmpty())
+        val tempScaled = mutableListOf<Bitmap>()
+        val safeSamples = sampleBitmaps.take(6).map { orig ->
+            downscaleForAiPayload(orig, 640).also { scaled ->
+                if (scaled !== orig) tempScaled.add(scaled)
             }
-            buf.toString()
+        }
+        val jsonStr = try {
+            val prompt = content {
+                safeSamples.forEach { image(it) }
+                text(
+                    """
+                    Anda adalah Principal Optical Color Scientist. Berikut adalah hingga ${safeSamples.size} sampel medoid terstratifikasi yang mewakili distribusi batch foto kamera '$cameraLabel' tanpa asumsi stereotip merek.
+                    Telemetri fisik teragregasi penuh (seluruh sampel batch Oklab, sub-lensa, cahaya & MTF lokal): $localStatsSummary.
+                    Ukur karakter pemrosesan ISP secara objektif:
+                    1. Rasio ringing halo 1-2px di tepi kontras tinggi (haloOvershootSeverity) vs tekstur asli.
+                    2. Defisit mikro-varians / penghalusan cat air di area bayangan & midtone rata (microVarianceDeficit).
+                    3. Bias pencerahan/pemutihan kulit buatan (skinBiasDeltaL) dan pergeseran saturasi kulit (skinBiasDeltaChroma) pada koridor Oklab ~52°.
+                    4. Bias saturasi & hue 12-pita spektral (setiap 30° dari 0° hingga 330°; pisahkan merah vermilion 30° dari kulit manusia 60° dan kuning amber 90°).
+                    """.trimIndent()
+                )
+            }
+
+            runWithFallback(primarySourceModel, fallbackSourceModel) { model ->
+                val buf = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+                buf.toString()
+            }
+        } finally {
+            tempScaled.forEach { if (!it.isRecycled) it.recycle() }
         }
         if (jsonStr.isBlank()) throw IllegalStateException("Respons analisis AI kosong.")
 
@@ -336,31 +345,47 @@ class OpticalAiService {
     suspend fun distillTargetCameraReference(
         referenceBitmaps: List<Bitmap>,
         brandSystem: CameraBrandSystem,
-        localStats: List<ImageOpticalStats>
+        localStats: List<ImageOpticalStats>,
+        aggregatedTelemetrySummary: String = ""
     ): DistilledTargetAiResult {
-        val safeRefs = referenceBitmaps.take(4).map { downscaleForAiPayload(it, 640) }
+        val tempScaled = mutableListOf<Bitmap>()
+        val safeRefs = referenceBitmaps.take(6).map { orig ->
+            downscaleForAiPayload(orig, 640).also { scaled ->
+                if (scaled !== orig) tempScaled.add(scaled)
+            }
+        }
         val avgL = localStats.map { it.oklabMeanL }.average()
         val avgStdL = localStats.map { it.oklabStdL }.average()
         val avgA = localStats.map { it.oklabMeanA }.average()
         val avgB = localStats.map { it.oklabMeanB }.average()
-        val prompt = content {
-            safeRefs.forEach { image(it) }
-            text(
-                """
-                Anda adalah Master Film & Camera Optical Scientist. Foto ini adalah sampel referensi asli kamera ${brandSystem.displayName}
-                (Oklab MeanL=${"%.2f".format(avgL)}, StdL=${"%.2f".format(avgStdL)}, MeanA=${"%.3f".format(avgA)}, MeanB=${"%.3f".format(avgB)}).
-                PENTING (Scene-Normalized De-Biasing): Pisahkan warna pencahayaan adegan sesaat (misal lampu tungsten malam, golden hour, atau bayangan biru) dari karakter optik intrinsik sensor/emulsi kamera ini agar profil yang diekstrak tetap netral dan akurat saat diterapkan pada foto siang hari!
-                Ekstrak kurva tonal intrinsik (shadowToe, midtoneGamma, soft-knee highlightShoulder), cross-talk 12-pita spektral setiap 30° (0°, 30° Vermilion, 60° Skin Corridor, 90° Amber, 120°..330°) antara zona bayangan & midtone, 3D Pop, halation, dan tekstur butirannya.
-                """.trimIndent()
-            )
+        val telemetryBlock = if (aggregatedTelemetrySummary.isNotBlank()) {
+            "Telemetri batch penuh (${localStats.size} foto): $aggregatedTelemetrySummary."
+        } else {
+            "Total sampel=${localStats.size} (Oklab MeanL=${"%.2f".format(avgL)}, StdL=${"%.2f".format(avgStdL)}, MeanA=${"%.3f".format(avgA)}, MeanB=${"%.3f".format(avgB)})."
         }
 
-        val jsonStr = runWithFallback(primaryTargetModel, fallbackTargetModel) { model ->
-            val buf = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buf.append(chunk.text.orEmpty())
+        val jsonStr = try {
+            val prompt = content {
+                safeRefs.forEach { image(it) }
+                text(
+                    """
+                    Anda adalah Master Film & Camera Optical Scientist. Berikut adalah ${safeRefs.size} sampel medoid terstratifikasi dari batch ${localStats.size} foto referensi asli ${brandSystem.displayName}.
+                    $telemetryBlock
+                    PENTING (Scene-Normalized De-Biasing): Pisahkan warna pencahayaan adegan sesaat (misal lampu tungsten malam, golden hour, atau bayangan biru) dari karakter optik intrinsik sensor/emulsi kamera/film ini agar profil yang diekstrak tetap netral dan akurat saat diterapkan pada foto siang hari!
+                    Ekstrak kurva tonal intrinsik (shadowToe, midtoneGamma, soft-knee highlightShoulder), cross-talk 12-pita spektral setiap 30° (0°, 30° Vermilion, 60° Skin Corridor, 90° Amber, 120°..330°) antara zona bayangan & midtone, 3D Pop, halation, dan tekstur butirannya.
+                    """.trimIndent()
+                )
             }
-            buf.toString()
+
+            runWithFallback(primaryTargetModel, fallbackTargetModel) { model ->
+                val buf = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+                buf.toString()
+            }
+        } finally {
+            tempScaled.forEach { if (!it.isRecycled) it.recycle() }
         }
         if (jsonStr.isBlank()) throw IllegalStateException("Respons ekstraksi kamera referensi kosong.")
 

@@ -212,7 +212,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             vaultMessage = vaultMessage,
                             onDismissVaultMessage = viewModel::clearVaultMessage,
                             onNavigateTab = viewModel::selectTab,
-                            onImportPhotoToEditor = { uri -> viewModel.loadPhotoIntoEditor(uri, openEditorTab = true) },
+                            onImportPhotosToEditor = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = true) },
                             onSelectTargetAndOpenEditor = { tgt ->
                                 viewModel.selectTargetProfile(tgt)
                                 viewModel.selectTab(AppTab.DARKROOM_EDITOR)
@@ -234,6 +234,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onPickSourceGallerySamples = viewModel::inspectGallerySamplesForSourceDna,
                             onCalibrateDetectedGroup = viewModel::calibrateSourceGroup,
                             onPickTargetReferenceSamples = viewModel::calibrateTargetCameraReferences,
+                            onCancelCalibration = viewModel::cancelCalibrationBatch,
                             onDeleteCustomTarget = viewModel::deleteCustomTarget
                         )
 
@@ -263,7 +264,10 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             selectedTargetId = selectedTargetId,
                             selectedBrand = selectedBrand,
                             personalTaste = personalTaste,
-                            onImportPhoto = { uri -> viewModel.loadPhotoIntoEditor(uri, openEditorTab = false) },
+                            onImportPhotos = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = false) },
+                            onSelectQueuePhoto = viewModel::selectQueuePhoto,
+                            onExportBatchQueue = viewModel::exportBatchQueueToGallery,
+                            onCancelBatchExport = viewModel::cancelBatchExport,
                             onSelectSource = viewModel::selectSourceProfile,
                             onSelectBrand = viewModel::selectBrandFilter,
                             onSelectTarget = viewModel::selectTargetProfile,

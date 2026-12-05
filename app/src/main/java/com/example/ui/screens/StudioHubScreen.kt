@@ -39,6 +39,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +48,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +71,7 @@ import com.example.data.PersonalTasteEntity
 import com.example.data.SavedEditEntity
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
+import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.viewmodel.AppTab
 
@@ -78,16 +86,18 @@ fun StudioHubScreen(
     vaultMessage: String?,
     onDismissVaultMessage: () -> Unit,
     onNavigateTab: (AppTab) -> Unit,
-    onImportPhotoToEditor: (Uri) -> Unit,
+    onImportPhotosToEditor: (List<Uri>) -> Unit,
     onSelectTargetAndOpenEditor: (TargetCameraDnaEntity) -> Unit,
     onExportVault: (Uri) -> Unit,
     onImportVault: (Uri) -> Unit
 ) {
+    val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
     val photoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onImportPhotoToEditor(uri)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportPhotosToEditor(uris)
     }
+    var hubBrandFilter by rememberSaveable { mutableStateOf("ALL") }
 
     val exportVaultLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -169,7 +179,7 @@ fun StudioHubScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "Belajar seumur hidup dari Sensor DNA smartphone Anda untuk replikasi optik Leica, Ricoh GR, Fujifilm & Hasselblad tanpa batas kedaluwarsa.",
+                                text = "Belajar seumur hidup dari Sensor DNA smartphone Anda untuk replikasi optik Leica, Ricoh GR, Fujifilm, Hasselblad, Kodak & Ilford.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
@@ -353,8 +363,16 @@ fun StudioHubScreen(
                 }
             }
 
-            // 4. Camera Brand Optical Library Strip (Leica, Ricoh GR, Fujifilm, Hasselblad)
+            // 4. Camera Brand & Analog Film Optical Library Strip
             item {
+                val filteredHubTargets = remember(targetProfiles, hubBrandFilter) {
+                    if (hubBrandFilter == "ALL") {
+                        targetProfiles
+                    } else {
+                        val sub = targetProfiles.filter { it.brandSystem == hubBrandFilter }
+                        sub.ifEmpty { targetProfiles }
+                    }
+                }
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -362,7 +380,7 @@ fun StudioHubScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Katalog Karakter Kamera Optik",
+                            text = "Katalog Karakter Kamera & Film",
                             style = MaterialTheme.typography.titleLarge
                         )
                         Text(
@@ -374,10 +392,39 @@ fun StudioHubScreen(
                                 .padding(4.dp)
                         )
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item(key = "ALL") {
+                            FilterChip(
+                                selected = hubBrandFilter == "ALL",
+                                onClick = { hubBrandFilter = "ALL" },
+                                label = { Text("Semua (${targetProfiles.size})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = Color.White
+                                ),
+                                modifier = Modifier.testTag("hub_brand_chip_all")
+                            )
+                        }
+                        items(CameraBrandSystem.entries, key = { it.name }) { brand ->
+                            FilterChip(
+                                selected = hubBrandFilter == brand.name,
+                                onClick = { hubBrandFilter = brand.name },
+                                label = { Text(brand.displayName) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = Color.White
+                                ),
+                                modifier = Modifier.testTag("hub_brand_chip_${brand.name.lowercase()}")
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
 
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(targetProfiles, key = { it.id }) { profile ->
+                        items(filteredHubTargets, key = { it.id }) { profile ->
                             val isSelected = profile.id == selectedTargetId
                             val brandLabel = runCatching { CameraBrandSystem.valueOf(profile.brandSystem).badgeCode }
                                 .getOrDefault("OPTIC")
@@ -525,7 +572,7 @@ fun StudioHubScreen(
                                         .width(165.dp)
                                         .clickable {
                                             runCatching { Uri.parse(item.outputUri) }.getOrNull()?.let {
-                                                onImportPhotoToEditor(it)
+                                                onImportPhotosToEditor(listOf(it))
                                             }
                                         },
                                     shape = MaterialTheme.shapes.medium,

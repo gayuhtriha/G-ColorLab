@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -26,12 +27,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -44,6 +48,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -71,13 +76,17 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.data.PersonalTasteEntity
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
+import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
 import com.example.viewmodel.EditorState
@@ -94,7 +103,10 @@ fun DarkroomEditorScreen(
     selectedTargetId: String,
     selectedBrand: CameraBrandSystem,
     personalTaste: PersonalTasteEntity?,
-    onImportPhoto: (Uri) -> Unit,
+    onImportPhotos: (List<Uri>) -> Unit,
+    onSelectQueuePhoto: (Int) -> Unit = {},
+    onExportBatchQueue: () -> Unit = {},
+    onCancelBatchExport: () -> Unit = {},
     onSelectSource: (SourceSensorDnaEntity) -> Unit,
     onSelectBrand: (CameraBrandSystem) -> Unit,
     onSelectTarget: (TargetCameraDnaEntity) -> Unit,
@@ -108,10 +120,11 @@ fun DarkroomEditorScreen(
     onExportMasterJpeg: () -> Unit,
     onDismissBanner: () -> Unit
 ) {
+    val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
     val photoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) onImportPhoto(uri)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportPhotos(uris)
     }
 
     var showSaveRecipeDialog by rememberSaveable { mutableStateOf(false) }
@@ -210,6 +223,9 @@ fun DarkroomEditorScreen(
                         onPickPhoto = {
                             photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         },
+                        onSelectQueuePhoto = onSelectQueuePhoto,
+                        onExportBatchQueue = onExportBatchQueue,
+                        onCancelBatchExport = onCancelBatchExport,
                         onToggleBeforeAfter = onToggleBeforeAfter,
                         onUpdateSplitFraction = onUpdateSplitFraction,
                         onExportMasterJpeg = onExportMasterJpeg,
@@ -259,6 +275,9 @@ fun DarkroomEditorScreen(
                     onPickPhoto = {
                         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
+                    onSelectQueuePhoto = onSelectQueuePhoto,
+                    onExportBatchQueue = onExportBatchQueue,
+                    onCancelBatchExport = onCancelBatchExport,
                     onToggleBeforeAfter = onToggleBeforeAfter,
                     onUpdateSplitFraction = onUpdateSplitFraction,
                     onExportMasterJpeg = onExportMasterJpeg,
@@ -293,6 +312,9 @@ private fun DarkroomCanvasSection(
     activeSource: SourceSensorDnaEntity?,
     onOpenSourceSheet: () -> Unit,
     onPickPhoto: () -> Unit,
+    onSelectQueuePhoto: (Int) -> Unit,
+    onExportBatchQueue: () -> Unit,
+    onCancelBatchExport: () -> Unit,
     onToggleBeforeAfter: (Boolean) -> Unit,
     onUpdateSplitFraction: (Float) -> Unit,
     onExportMasterJpeg: () -> Unit,
@@ -496,6 +518,177 @@ private fun DarkroomCanvasSection(
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White
                         )
+                    }
+                }
+            }
+        }
+
+        // Compact Memory-Safe Session Filmstrip & Sequential Batch Export Queue (shown when >1 photo imported)
+        if (editorState.sessionQueueUris.size > 1) {
+            SessionFilmstripQueueBar(
+                queueUris = editorState.sessionQueueUris,
+                activeIndex = editorState.activeQueueIndex,
+                isBatchExporting = editorState.isBatchExporting,
+                batchCompleted = editorState.batchExportCompleted,
+                batchTotal = editorState.batchExportTotal,
+                onSelectIndex = onSelectQueuePhoto,
+                onExportBatch = onExportBatchQueue,
+                onCancelBatch = onCancelBatchExport
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionFilmstripQueueBar(
+    queueUris: List<Uri>,
+    activeIndex: Int,
+    isBatchExporting: Boolean,
+    batchCompleted: Int,
+    batchTotal: Int,
+    onSelectIndex: (Int) -> Unit,
+    onExportBatch: () -> Unit,
+    onCancelBatch: () -> Unit
+) {
+    val context = LocalContext.current
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("editor_session_filmstrip")
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Collections,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "ANTREAN SESI • ${activeIndex + 1} / ${queueUris.size} FOTO",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                if (isBatchExporting) {
+                    OutlinedButton(
+                        onClick = onCancelBatch,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("editor_cancel_batch_export_btn")
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Batalkan batch ekspor",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Batal ($batchCompleted/$batchTotal)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onExportBatch,
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("editor_batch_export_btn")
+                    ) {
+                        Icon(
+                            Icons.Filled.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Batch Simpan (${queueUris.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
+
+            if (isBatchExporting && batchTotal > 0) {
+                val frac = (batchCompleted.toFloat() / batchTotal.coerceAtLeast(1).toFloat()).coerceIn(0.03f, 1f)
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = MaterialTheme.colorScheme.secondary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                )
+            }
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(queueUris, key = { idx, uri -> "$idx-$uri" }) { idx, uri ->
+                    val isSelected = idx == activeIndex
+                    val borderColor = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = borderColor,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .clickable { onSelectIndex(idx) }
+                            .testTag("filmstrip_item_$idx")
+                    ) {
+                        AsyncImage(
+                            model = remember(uri) {
+                                ImageRequest.Builder(context)
+                                    .data(uri)
+                                    .size(160)
+                                    .crossfade(true)
+                                    .build()
+                            },
+                            contentDescription = "Foto antrean ${idx + 1}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Surface(
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(topStart = 6.dp),
+                            modifier = Modifier.align(Alignment.BottomEnd)
+                        ) {
+                            Text(
+                                text = "${idx + 1}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
                     }
                 }
             }

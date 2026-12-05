@@ -3,20 +3,30 @@ package com.example
 import com.example.data.CuratedCameraProfiles
 import com.example.data.ExifAndVaultManager
 import com.example.data.GColorLabRepository
+import com.example.engine.BatchCalibrationAggregator
 import com.example.engine.CameraLensRouter
 import com.example.engine.CameraSensorProbe
 import com.example.engine.ComputeTier
 import com.example.engine.DeviceCapabilityResolver
+import com.example.engine.IndexedSampleTelemetry
 import com.example.engine.LensSwitchTopology
+import com.example.engine.MediaPickerLimitHelper
 import com.example.engine.OklabAndStatsAnalyzer
+import com.example.engine.SixStageOpticalEngine
 import com.example.engine.UltraHdrGainmapHelper
 import com.example.model.CameraBrandSystem
+import com.example.model.EditSliders
+import com.example.model.ImageOpticalStats
+import com.example.model.LightingBucket
 import com.example.model.SPECTRAL_BAND_COUNT
+import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
 class ExampleUnitTest {
@@ -385,12 +395,20 @@ class ExampleUnitTest {
     @Test
     fun `vault v1 backward compatibility and clamping remain intact`() {
         val profiles = CuratedCameraProfiles.builtInTargetProfiles()
-        assertEquals(12, profiles.size)
+        assertEquals(15, profiles.size)
+        assertTrue(profiles.all { it.isBuiltIn })
         val brands = profiles.map { it.brandSystem }.toSet()
         assertTrue(CameraBrandSystem.LEICA.name in brands)
         assertTrue(CameraBrandSystem.RICOH_GR.name in brands)
         assertTrue(CameraBrandSystem.FUJIFILM.name in brands)
         assertTrue(CameraBrandSystem.HASSELBLAD.name in brands)
+        assertTrue(CameraBrandSystem.KODAK.name in brands)
+        assertTrue(CameraBrandSystem.ILFORD.name in brands)
+
+        val profileIds = profiles.map { it.id }.toSet()
+        assertTrue("kodak_portra_400" in profileIds)
+        assertTrue("kodak_gold_200" in profileIds)
+        assertTrue("ilford_hp5_plus_400" in profileIds)
 
         // Legacy 6-band encoded HSL string from gcolorlab_vault_v1 upgrades smoothly to 12 bands
         val legacy6Encoded = "-4.000,2.000,-10.000,4.000,-5.000,-2.000|1.120,0.950,0.880,1.020,0.940,0.960|0,0,0,0,0,0"
@@ -423,5 +441,209 @@ class ExampleUnitTest {
         assertEquals(0.38f, reg.effectiveLambda, 1e-4f)
         assertTrue("Dark night MeanL=0.22 must regularize safely >=0.36, got ${reg.meanL}", reg.meanL >= 0.36f)
         assertTrue("Warm tungsten MeanB=0.085 must regularize <=0.038, got ${reg.meanB}", reg.meanB <= 0.038f)
+    }
+
+    @Test
+    fun `analog film presets render pure zero-cast ilford hp5 monochrome and panchromatic separation`() {
+        val profiles = CuratedCameraProfiles.builtInTargetProfiles()
+        val portra = profiles.firstOrNull { it.id == "kodak_portra_400" }
+        val gold = profiles.firstOrNull { it.id == "kodak_gold_200" }
+        val hp5 = profiles.firstOrNull { it.id == "ilford_hp5_plus_400" }
+        assertNotNull(portra)
+        assertNotNull(gold)
+        assertNotNull(hp5)
+        assertEquals(SensorTextureType.KODAK_PORTRA_TGRAIN.name, portra!!.microTextureType)
+        assertEquals(SensorTextureType.KODAK_GOLD_HALIDE.name, gold!!.microTextureType)
+        assertEquals(SensorTextureType.ILFORD_HP5_CUBIC_400.name, hp5!!.microTextureType)
+        assertTrue(hp5.isMonochrome)
+
+        val srcDna = CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val w = 24
+        val h = 24
+        // 4 quadrants of vivid color: Q0=warm coral skin, Q1=vivid cobalt sky, Q2=green foliage, Q3=flat mid-gray
+        val inputPixels = IntArray(w * h)
+        fun packRgb(r: Int, g: Int, b: Int): Int = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                inputPixels[y * w + x] = when {
+                    y < 12 && x < 12 -> packRgb(218, 128, 96)   // Q0: warm red-orange skin
+                    y < 12 && x >= 12 -> packRgb(48, 118, 226)  // Q1: deep cobalt blue sky
+                    y >= 12 && x < 12 -> packRgb(64, 156, 72)   // Q2: green foliage
+                    else -> packRgb(128, 128, 128)              // Q3: flat mid-gray emulsion patch
+                }
+            }
+        }
+
+        // 1. Ilford HP5 Plus 400: 100% zero chroma cast (C < 0.002), panchromatic lift on skin vs blue sky, and cubic grain
+        val hp5Params = SixStageOpticalEngine.resolveOpticalParams(
+            width = w,
+            height = h,
+            sourceDna = srcDna,
+            targetDna = hp5,
+            sliders = EditSliders(microTextureGrain = 0.55f, lensFalloff = 0f),
+            exifInfo = null,
+            taste = null,
+            capabilities = null,
+            preferGpu = false
+        )
+        val hp5Out = SixStageOpticalEngine.processArgbPixelsCpu(
+            pixels = inputPixels.copyOf(),
+            tileW = w,
+            tileH = h,
+            p = hp5Params,
+            coreX0 = 0,
+            coreY0 = 0,
+            coreW = w,
+            coreH = h,
+            padX0 = 0,
+            padY0 = 0
+        )
+
+        val oklab = FloatArray(3)
+        var skinLumSum = 0.0
+        var skyLumSum = 0.0
+        val grayPatchLums = ArrayList<Float>()
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val px = hp5Out[y * w + x]
+                val r8 = (px shr 16) and 0xFF
+                val g8 = (px shr 8) and 0xFF
+                val b8 = px and 0xFF
+                OklabAndStatsAnalyzer.linearRgbToOklab(
+                    OklabAndStatsAnalyzer.SRGB_TO_LINEAR[r8],
+                    OklabAndStatsAnalyzer.SRGB_TO_LINEAR[g8],
+                    OklabAndStatsAnalyzer.SRGB_TO_LINEAR[b8],
+                    oklab
+                )
+                val chroma = hypot(oklab[1], oklab[2])
+                assertTrue(
+                    "Ilford HP5 output pixel ($x,$y) must be pure zero-cast monochrome (C < 0.002), got C=$chroma",
+                    chroma < 0.002f
+                )
+                if (y in 2..9 && x in 2..9) skinLumSum += oklab[0]
+                if (y in 2..9 && x in 14..21) skyLumSum += oklab[0]
+                if (y in 14..21 && x in 14..21) grayPatchLums.add(oklab[0])
+            }
+        }
+
+        val skinMeanL = (skinLumSum / 64.0).toFloat()
+        val skyMeanL = (skyLumSum / 64.0).toFloat()
+        assertTrue(
+            "Panchromatic response should render warm skin ($skinMeanL) brighter than deep blue sky ($skyMeanL)",
+            skinMeanL > skyMeanL + 0.08f
+        )
+
+        val grayMean = grayPatchLums.average().toFloat()
+        val grayStd = sqrt(grayPatchLums.map { (it - grayMean) * (it - grayMean) }.average()).toFloat()
+        assertTrue(
+            "Ilford HP5 cubic 400 grain should create crisp monochrome micro-texture on flat gray (std=$grayStd)",
+            grayStd > 0.002f
+        )
+
+        // 2. Kodak Portra 400 & Kodak Gold 200 execute cleanly with warm highlight character and finite RGB pixels
+        for (colorFilm in listOf(portra, gold)) {
+            val filmParams = SixStageOpticalEngine.resolveOpticalParams(
+                width = w,
+                height = h,
+                sourceDna = srcDna,
+                targetDna = colorFilm,
+                sliders = EditSliders(microTextureGrain = 0.45f, lensFalloff = 0.2f),
+                exifInfo = null,
+                taste = null,
+                capabilities = null,
+                preferGpu = false
+            )
+            val filmOut = SixStageOpticalEngine.processArgbPixelsCpu(
+                pixels = inputPixels.copyOf(),
+                tileW = w,
+                tileH = h,
+                p = filmParams,
+                coreX0 = 0,
+                coreY0 = 0,
+                coreW = w,
+                coreH = h,
+                padX0 = 0,
+                padY0 = 0
+            )
+            assertEquals(w * h, filmOut.size)
+            assertTrue(filmOut.all { ((it ushr 24) and 0xFF) == 0xFF })
+        }
+    }
+
+    @Test
+    fun `stratified batch aggregator selects at most 6 medoids across 30 multi-lens multi-lighting samples`() {
+        // Cross-OS safe PickMultipleVisualMedia limit clamping
+        assertEquals(50, MediaPickerLimitHelper.computeClampedPickLimit(50, null))
+        assertEquals(50, MediaPickerLimitHelper.computeClampedPickLimit(50, 100))
+        assertEquals(30, MediaPickerLimitHelper.computeClampedPickLimit(50, 30))
+        assertEquals(2, MediaPickerLimitHelper.computeClampedPickLimit(1, 1))
+
+        val lenses = SubLensCategory.entries
+        val lights = LightingBucket.entries
+
+        // Generate 30 synthetic telemetry samples spanning all 4 lighting buckets and all 4 sub-lens categories
+        val syntheticBatch30 = (0 until 30).map { idx ->
+            val lens = lenses[idx % lenses.size]
+            val light = lights[(idx / 2) % lights.size]
+            val baseL = when (light) {
+                LightingBucket.DAYLIGHT -> 0.58f
+                LightingBucket.OVERCAST_SHADE -> 0.50f
+                LightingBucket.WARM_INDOOR -> 0.46f
+                LightingBucket.LOW_LIGHT -> 0.31f
+            }
+            val jitter = (idx % 5 - 2) * 0.012f
+            val st = ImageOpticalStats(
+                oklabMeanL = baseL + jitter,
+                oklabStdL = 0.20f + (idx % 4) * 0.015f,
+                oklabMeanA = 0.006f + jitter * 0.2f,
+                oklabStdA = 0.028f,
+                oklabMeanB = if (light == LightingBucket.WARM_INDOOR) 0.036f else 0.014f,
+                oklabStdB = 0.032f,
+                quantileP05 = 0.05f,
+                quantileP25 = 0.26f,
+                quantileP50 = baseL,
+                quantileP75 = 0.76f,
+                quantileP95 = 0.93f,
+                hfSharpnessIndex = if (lens == SubLensCategory.INSENSOR_CROP_2X) 0.58f else 0.42f,
+                mfPopIndex = 0.46f,
+                shadowSmoothness = 0.48f,
+                haloOvershootIndex = if (lens == SubLensCategory.INSENSOR_CROP_2X) 0.52f else 0.34f,
+                microVarianceDeficit = 0.28f
+            )
+            IndexedSampleTelemetry(
+                sampleIndex = idx,
+                subLens = lens,
+                lighting = light,
+                stats = st
+            )
+        }
+
+        val summary = BatchCalibrationAggregator.selectStratifiedMedoids(
+            samples = syntheticBatch30,
+            maxMedoids = 6,
+            priorSampleCount = 12,
+            hasAiDistillation = true
+        )
+
+        assertEquals(30, summary.totalSampleCount)
+        assertEquals(6, summary.selectedMedoidIndices.size)
+        assertTrue(summary.selectedMedoidIndices.distinct().size == 6)
+        assertEquals(30, summary.lensCounts.values.sum())
+        assertEquals(30, summary.lightingCounts.values.sum())
+        assertEquals(lights.toSet(), summary.coveredLightingBuckets)
+        assertEquals(lenses.toSet(), summary.coveredSubLenses)
+
+        // All 4 lighting buckets and all 4 sub-lenses must be represented inside the <= 6 selected medoids
+        val medoidLights = summary.selectedMedoidIndices.map { syntheticBatch30[it].lighting }.toSet()
+        val medoidLenses = summary.selectedMedoidIndices.map { syntheticBatch30[it].subLens }.toSet()
+        assertEquals("Medoids must span all 4 lighting buckets", lights.toSet(), medoidLights)
+        assertEquals("Medoids must span all 4 sub-lenses", lenses.toSet(), medoidLenses)
+
+        // Cumulative weights scale proportionally to the full 30-sample batch against 12 prior samples
+        assertEquals(12.0f, summary.cumulativeOldWeight, 1e-4f)
+        assertEquals(30f * 1.35f, summary.cumulativeNewWeight, 1e-3f)
+        assertTrue(summary.telemetryPromptText.contains("TotalBatchSamples=30"))
+        assertTrue(summary.telemetryPromptText.contains("RepresentativeMedoids=6"))
     }
 }

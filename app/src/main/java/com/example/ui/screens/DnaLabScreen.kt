@@ -24,12 +24,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material3.Button
@@ -50,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
+import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.LightingBucket
 import com.example.model.PipelineSourceType
@@ -91,20 +95,23 @@ fun DnaLabScreen(
     onPickSourceGallerySamples: (List<Uri>) -> Unit,
     onCalibrateDetectedGroup: (SampleCameraGroup) -> Unit,
     onPickTargetReferenceSamples: (List<Uri>, CameraBrandSystem, String, String?) -> Unit,
+    onCancelCalibration: () -> Unit = {},
     onDeleteCustomTarget: (String) -> Unit
 ) {
     var refBrand by rememberSaveable { mutableStateOf(CameraBrandSystem.LEICA) }
     var refCustomName by rememberSaveable { mutableStateOf("") }
     var enrichExistingTargetId by rememberSaveable { mutableStateOf<String?>(null) }
 
+    val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
+
     val sourceMultiPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
     ) { uris ->
         if (uris.isNotEmpty()) onPickSourceGallerySamples(uris)
     }
 
     val targetRefMultiPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
     ) { uris ->
         if (uris.isNotEmpty()) {
             onPickTargetReferenceSamples(uris, refBrand, refCustomName, enrichExistingTargetId)
@@ -215,24 +222,80 @@ fun DnaLabScreen(
                     is CalibrationUiState.Running -> {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary)
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(26.dp),
-                                    strokeWidth = 2.5.dp,
-                                    color = MaterialTheme.colorScheme.secondary
-                                )
-                                Spacer(modifier = Modifier.width(14.dp))
-                                Text(
-                                    text = calibrationState.stepMessage,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(24.dp),
+                                            strokeWidth = 2.5.dp,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            if (calibrationState.totalCount > 0) {
+                                                Text(
+                                                    text = "BATCH PROGRES • ${calibrationState.processedCount} / ${calibrationState.totalCount} FOTO",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.secondary
+                                                )
+                                            }
+                                            Text(
+                                                text = calibrationState.stepMessage,
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    OutlinedButton(
+                                        onClick = onCancelCalibration,
+                                        contentPadding = PaddingValues(horizontal = 12.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("btn_cancel_calibration")
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "Batalkan batch kalibrasi",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Batalkan",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                                if (calibrationState.totalCount > 0) {
+                                    val frac = (calibrationState.processedCount.toFloat() /
+                                        calibrationState.totalCount.coerceAtLeast(1).toFloat()).coerceIn(0.03f, 1f)
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp)),
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                                    )
+                                }
                             }
                         }
                     }
@@ -290,7 +353,7 @@ fun DnaLabScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Pisahkan otomatis karakter Kamera Internal (1-Pipeline murni) dari aplikasi kamera lain (Kamera Bawaan HP, GCam) beserta sub-lensa 0.6x / 1x / Tele via EXIF.",
+                                text = "Pilih hingga $safeMaxPickItems foto sekaligus (siang, indoor, malam & sub-lensa 0.6x / 1x / 2x / Tele). Sistem memisahkan pipeline kamera secara otomatis dan mengekstrak Oklab 12-pita secara streaming bebas OOM.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -327,7 +390,7 @@ fun DnaLabScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Sampel Galeri", style = MaterialTheme.typography.labelLarge)
+                                    Text("Batch Galeri (≤$safeMaxPickItems)", style = MaterialTheme.typography.labelLarge)
                                 }
                             }
                         }
@@ -491,19 +554,24 @@ fun DnaLabScreen(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Masukkan foto sampel asli jepretan kamera Leica, Ricoh GR, Fujifilm, atau Hasselblad favorit Anda. G-ColorLab membedah distribusi Oklab, kurva kuantil, 3D cross-talk, dan mikro-kontrasnya menjadi DNA Target abadi.",
+                                text = "Masukkan hingga $safeMaxPickItems foto sampel asli kamera Leica, Ricoh GR, Fujifilm, Hasselblad, atau scan emulsi Kodak & Ilford sekaligus. G-ColorLab menyuling statistik Oklab 12-pita & medoid adegan menjadi DNA Target abadi.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
                             Spacer(modifier = Modifier.height(12.dp))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val referenceBrands = remember {
                                 listOf(
                                     CameraBrandSystem.LEICA,
                                     CameraBrandSystem.RICOH_GR,
                                     CameraBrandSystem.FUJIFILM,
-                                    CameraBrandSystem.HASSELBLAD
-                                ).forEach { brand ->
+                                    CameraBrandSystem.HASSELBLAD,
+                                    CameraBrandSystem.KODAK,
+                                    CameraBrandSystem.ILFORD
+                                )
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(referenceBrands, key = { it.name }) { brand ->
                                     FilterChip(
                                         selected = refBrand == brand,
                                         onClick = {
@@ -513,7 +581,10 @@ fun DnaLabScreen(
                                         label = { Text(brand.displayName) },
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = MaterialTheme.colorScheme.primaryContainer
-                                        )
+                                        ),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("dna_ref_brand_${brand.name.lowercase()}")
                                     )
                                 }
                             }
@@ -571,9 +642,9 @@ fun DnaLabScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = if (enrichExistingTargetId == null) {
-                                        "Pilih Foto Asli ${refBrand.displayName} & Ekstrak DNA"
+                                        "Pilih Batch Foto ${refBrand.displayName} (≤$safeMaxPickItems) & Ekstrak DNA"
                                     } else {
-                                        "Tambah Sampel Asli ke Profil Ini"
+                                        "Tambah Batch Sampel (≤$safeMaxPickItems) ke Profil Ini"
                                     }
                                 )
                             }

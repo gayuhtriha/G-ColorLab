@@ -11,6 +11,8 @@ enum class CameraBrandSystem(val displayName: String, val badgeCode: String) {
     RICOH_GR("Ricoh GR", "RICOH"),
     FUJIFILM("Fujifilm", "FUJI"),
     HASSELBLAD("Hasselblad", "HNCS"),
+    KODAK("Kodak Film", "KODAK"),
+    ILFORD("Ilford B&W", "ILFORD"),
     CUSTOM_USER("Resep Kustom", "USER")
 }
 
@@ -49,7 +51,10 @@ enum class SensorTextureType(val label: String) {
     LEICA_FINE_CMOS("Leica Fine Luminance CMOS"),
     FUJI_XTRANS_6X6("Fujifilm 6x6 Aperiodic X-Trans"),
     RICOH_SLIDE_GRIT("Ricoh Positive Slide Emulsion"),
-    HASSELBLAD_PURE_16BIT("Hasselblad Ultra-Clean 16-Bit")
+    HASSELBLAD_PURE_16BIT("Hasselblad Ultra-Clean 16-Bit"),
+    KODAK_PORTRA_TGRAIN("Kodak Portra Tabular T-Grain"),
+    KODAK_GOLD_HALIDE("Kodak Gold 200 Silver Halide"),
+    ILFORD_HP5_CUBIC_400("Ilford HP5 Plus Cubic 400")
 }
 
 enum class CameraAspectMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {

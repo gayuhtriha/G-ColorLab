@@ -55,55 +55,65 @@ object CuratedCameraProfiles {
     }
 
     fun defaultLensOffsetsJson(): String {
-        val root = JSONObject()
-        SubLensCategory.entries.forEach { lens ->
-            val item = JSONObject()
-            when (lens) {
-                SubLensCategory.ULTRA_WIDE -> {
-                    item.put("wbTemp", 0.04)
-                    item.put("wbTint", -0.03)
-                    item.put("chromaScale", 0.96)
-                    item.put("count", 0)
+        return try {
+            val root = JSONObject()
+            SubLensCategory.entries.forEach { lens ->
+                val item = JSONObject()
+                when (lens) {
+                    SubLensCategory.ULTRA_WIDE -> {
+                        item.put("wbTemp", 0.04)
+                        item.put("wbTint", -0.03)
+                        item.put("chromaScale", 0.96)
+                        item.put("count", 0)
+                    }
+                    SubLensCategory.MAIN_WIDE -> {
+                        item.put("wbTemp", 0.0)
+                        item.put("wbTint", 0.0)
+                        item.put("chromaScale", 1.0)
+                        item.put("count", 0)
+                    }
+                    SubLensCategory.INSENSOR_CROP_2X -> {
+                        // Shares main sensor CFA but often receives extra digital contrast/chroma from mobile ISP
+                        item.put("wbTemp", 0.0)
+                        item.put("wbTint", 0.0)
+                        item.put("chromaScale", 1.02)
+                        item.put("count", 0)
+                    }
+                    SubLensCategory.OPTICAL_TELEPHOTO -> {
+                        item.put("wbTemp", -0.02)
+                        item.put("wbTint", 0.01)
+                        item.put("chromaScale", 1.03)
+                        item.put("count", 0)
+                    }
                 }
-                SubLensCategory.MAIN_WIDE -> {
-                    item.put("wbTemp", 0.0)
-                    item.put("wbTint", 0.0)
-                    item.put("chromaScale", 1.0)
-                    item.put("count", 0)
-                }
-                SubLensCategory.INSENSOR_CROP_2X -> {
-                    // Shares main sensor CFA but often receives extra digital contrast/chroma from mobile ISP
-                    item.put("wbTemp", 0.0)
-                    item.put("wbTint", 0.0)
-                    item.put("chromaScale", 1.02)
-                    item.put("count", 0)
-                }
-                SubLensCategory.OPTICAL_TELEPHOTO -> {
-                    item.put("wbTemp", -0.02)
-                    item.put("wbTint", 0.01)
-                    item.put("chromaScale", 1.03)
-                    item.put("count", 0)
-                }
+                root.put(lens.name, item)
             }
-            root.put(lens.name, item)
+            root.toString()
+        } catch (_: Exception) {
+            """{"ULTRA_WIDE":{"wbTemp":0.04,"wbTint":-0.03,"chromaScale":0.96,"count":0},"MAIN_WIDE":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"INSENSOR_CROP_2X":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.02,"count":0},"OPTICAL_TELEPHOTO":{"wbTemp":-0.02,"wbTint":0.01,"chromaScale":1.03,"count":0}}"""
         }
-        return root.toString()
     }
 
     fun defaultLightingBucketsJson(): String {
-        val root = JSONObject()
-        LightingBucket.entries.forEach { b ->
-            val obj = JSONObject()
-            obj.put("count", 0)
-            obj.put("wbAdjust", 0.0)
-            obj.put("shadowComp", 0.0)
-            root.put(b.name, obj)
+        return try {
+            val root = JSONObject()
+            LightingBucket.entries.forEach { b ->
+                val obj = JSONObject()
+                obj.put("count", 0)
+                obj.put("wbAdjust", 0.0)
+                obj.put("shadowComp", 0.0)
+                root.put(b.name, obj)
+            }
+            root.toString()
+        } catch (_: Exception) {
+            """{"DAYLIGHT":{"count":0,"wbAdjust":0.0,"shadowComp":0.0},"WARM_INDOOR":{"count":0,"wbAdjust":0.0,"shadowComp":0.0},"OVERCAST_SHADE":{"count":0,"wbAdjust":0.0,"shadowComp":0.0},"LOW_LIGHT":{"count":0,"wbAdjust":0.0,"shadowComp":0.0}}"""
         }
-        return root.toString()
     }
 
     fun createInitialInternalSourceProfile(): SourceSensorDnaEntity {
-        val deviceLabel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim()
+        val mfr = (Build.MANUFACTURER ?: "Android").replaceFirstChar { it.uppercase() }
+        val mdl = Build.MODEL ?: "Device"
+        val deviceLabel = "$mfr $mdl".trim()
         val chroma12 = BandHslShift.upgradeArrayTo12Bands(
             floatArrayOf(1.02f, 1.03f, 1.06f, 1.02f, 1.04f, 1.02f),
             1.0f
@@ -745,6 +755,162 @@ object CuratedCameraProfiles {
             referenceSampleCount = 115,
             sortOrder = 12,
             aiOpticalNotes = "Karakter optik Hasselblad XPan 45mm: lebar pandang sinematik dengan highlight roll-off seluloid medium format."
+        ),
+
+        // ==================== KODAK ANALOG FILM ====================
+        TargetCameraDnaEntity(
+            id = "kodak_portra_400",
+            name = "Kodak Portra 400",
+            brandSystem = CameraBrandSystem.KODAK.name,
+            subtitle = "Color Negative 400 • Tabular T-Grain",
+            description = "Standar emas film negatif potret profesional: bahu sorotan sangat landai tahan overexposure, bayangan terbuka lembut, pendaran peach-amber di highlight, hijau dedaunan olive-sage tenang, langit biru airy-cyan, dan proteksi koridor kulit 3D Oklab maksimal.",
+            oklabMeanL = 0.54f, oklabStdL = 0.20f,
+            oklabMeanA = 0.011f, oklabStdA = 0.044f,
+            oklabMeanB = 0.025f, oklabStdB = 0.049f,
+            shadowToe = 0.09f,
+            midtoneGamma = 1.02f,
+            highlightShoulder = 0.82f,
+            blackFloorLift = 0.022f,
+            splitShadowTintA = -0.002f, splitShadowTintB = 0.004f,
+            splitHighlightTintA = 0.006f, splitHighlightTintB = 0.019f,
+            shadowHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(2.5f, -2.5f, -9f, -5f, -7f, -1f),
+                    sat6 = floatArrayOf(0.94f, 0.90f, 0.76f, 0.86f, 0.85f, 0.90f),
+                    lum6 = floatArrayOf(0.02f, 0.02f, -0.03f, -0.01f, -0.02f, 0f),
+                    vermilionSatOverride = 0.96f,
+                    skinHueOverride = 0.6f,
+                    skinSatOverride = 0.96f
+                )
+            ),
+            midtoneHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(3.0f, -2.0f, -8f, -6f, -8f, -1f),
+                    sat6 = floatArrayOf(0.98f, 0.95f, 0.80f, 0.90f, 0.88f, 0.92f),
+                    lum6 = floatArrayOf(0.03f, 0.03f, -0.02f, 0.01f, 0.01f, 0.01f),
+                    vermilionSatOverride = 1.00f,
+                    skinHueOverride = 0.4f,
+                    skinSatOverride = 0.98f
+                )
+            ),
+            highlightHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(2.0f, -3.5f, -5f, -4f, -6f, 0f),
+                    sat6 = floatArrayOf(0.90f, 0.93f, 0.84f, 0.88f, 0.86f, 0.88f),
+                    lum6 = floatArrayOf(0.03f, 0.04f, 0.01f, 0.02f, 0.02f, 0.01f),
+                    skinHueOverride = 0.2f,
+                    skinSatOverride = 0.95f
+                )
+            ),
+            midFreqPopBoost = 0.68f,
+            hfEdgeSoftening = 0.82f,
+            preCurveCos4Vignette = 0.26f,
+            redHalationStrength = 0.28f,
+            microTextureType = SensorTextureType.KODAK_PORTRA_TGRAIN.name,
+            defaultGrain = 0.28f,
+            skinProtectionDefault = 0.96f,
+            referenceSampleCount = 175,
+            sortOrder = 13,
+            aiOpticalNotes = "Emulsi Kodak Vision3 / Portra 400 T-Grain: latitude highlight ekstra lebar dengan rona kulit pastel-organik."
+        ),
+        TargetCameraDnaEntity(
+            id = "kodak_gold_200",
+            name = "Kodak Gold 200",
+            brandSystem = CameraBrandSystem.KODAK.name,
+            subtitle = "Consumer Negative 200 • Golden Nostalgia",
+            description = "Kehangatan golden-hour klasik film seluloid liburan keluarga: dorongan keemasan kaya di midtone & highlight, bayangan cokelat-amber hangat, merah dan kuning ceria, biru kobalt nostalgik, serta halation merah-hangat lembut.",
+            oklabMeanL = 0.52f, oklabStdL = 0.23f,
+            oklabMeanA = 0.015f, oklabStdA = 0.052f,
+            oklabMeanB = 0.034f, oklabStdB = 0.058f,
+            shadowToe = 0.19f,
+            midtoneGamma = 0.97f,
+            highlightShoulder = 0.72f,
+            blackFloorLift = 0.018f,
+            splitShadowTintA = 0.006f, splitShadowTintB = 0.011f,
+            splitHighlightTintA = 0.007f, splitHighlightTintB = 0.024f,
+            shadowHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(3.0f, -3.5f, -5f, -2f, 3f, 2f),
+                    sat6 = floatArrayOf(1.10f, 1.14f, 0.88f, 0.92f, 1.04f, 0.98f),
+                    lum6 = floatArrayOf(0.01f, 0.02f, -0.04f, -0.02f, -0.04f, -0.01f),
+                    vermilionSatOverride = 1.14f,
+                    skinHueOverride = -0.8f,
+                    skinSatOverride = 1.00f
+                )
+            ),
+            midtoneHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(2.5f, -3.0f, -4f, -2f, 2.5f, 1.5f),
+                    sat6 = floatArrayOf(1.14f, 1.18f, 0.92f, 0.94f, 1.08f, 1.00f),
+                    lum6 = floatArrayOf(0.03f, 0.04f, -0.02f, -0.01f, -0.03f, 0f),
+                    vermilionSatOverride = 1.18f,
+                    skinHueOverride = -0.5f,
+                    skinSatOverride = 1.02f
+                )
+            ),
+            highlightHslJson = encodeBandHsl(
+                shift6To12(
+                    hue6 = floatArrayOf(2.0f, -4.0f, -2f, -1f, 1f, 1f),
+                    sat6 = floatArrayOf(1.02f, 1.10f, 0.90f, 0.90f, 0.96f, 0.94f),
+                    lum6 = floatArrayOf(0.03f, 0.04f, 0.01f, 0.01f, -0.01f, 0f),
+                    skinSatOverride = 0.98f
+                )
+            ),
+            midFreqPopBoost = 0.72f,
+            hfEdgeSoftening = 0.74f,
+            preCurveCos4Vignette = 0.34f,
+            redHalationStrength = 0.38f,
+            microTextureType = SensorTextureType.KODAK_GOLD_HALIDE.name,
+            defaultGrain = 0.38f,
+            skinProtectionDefault = 0.90f,
+            referenceSampleCount = 145,
+            sortOrder = 14,
+            aiOpticalNotes = "Coupler pewarna kuning-emas khas Kodak Gold 200 ASA dengan shadow toe amber-chocolate hangat."
+        ),
+
+        // ==================== ILFORD BLACK & WHITE FILM ====================
+        TargetCameraDnaEntity(
+            id = "ilford_hp5_plus_400",
+            name = "Ilford HP5 Plus 400",
+            brandSystem = CameraBrandSystem.ILFORD.name,
+            subtitle = "Panchromatic 400 • Pure Cubic Silver",
+            description = "Film dokumenter hitam-putih legendaris Inggris: respons spektral panchromatic murni yang mengangkat kecerahan kulit merah-oranye & meredupkan langit biru secara dramatis, kurva S-toe kaya abu-abu midtone, highlight tahan push, dan kristal perak kubik bebas bias warna 100%.",
+            oklabMeanL = 0.49f, oklabStdL = 0.25f,
+            oklabMeanA = 0.0f, oklabStdA = 0.0f,
+            oklabMeanB = 0.0f, oklabStdB = 0.0f,
+            shadowToe = 0.27f,
+            midtoneGamma = 0.95f,
+            highlightShoulder = 0.70f,
+            blackFloorLift = 0.012f,
+            // Strictly 0.0 split tints for 100% pure zero-cast darkroom silver gelatin neutrality (C < 0.002)
+            splitShadowTintA = 0f, splitShadowTintB = 0f,
+            splitHighlightTintA = 0f, splitHighlightTintB = 0f,
+            shadowHslJson = encodeBandHsl(
+                shift6To12(
+                    lum6 = floatArrayOf(0.05f, 0.04f, -0.06f, -0.05f, -0.10f, 0.01f)
+                )
+            ),
+            midtoneHslJson = encodeBandHsl(
+                shift6To12(
+                    lum6 = floatArrayOf(0.08f, 0.07f, -0.04f, -0.04f, -0.09f, 0.02f)
+                )
+            ),
+            highlightHslJson = encodeBandHsl(
+                shift6To12(
+                    lum6 = floatArrayOf(0.06f, 0.05f, -0.02f, -0.02f, -0.05f, 0.01f)
+                )
+            ),
+            midFreqPopBoost = 0.84f,
+            hfEdgeSoftening = 0.58f,
+            preCurveCos4Vignette = 0.38f,
+            redHalationStrength = 0.20f,
+            microTextureType = SensorTextureType.ILFORD_HP5_CUBIC_400.name,
+            defaultGrain = 0.46f,
+            skinProtectionDefault = 0.84f,
+            isMonochrome = true,
+            referenceSampleCount = 160,
+            sortOrder = 15,
+            aiOpticalNotes = "Sensitivitas panchromatic Ilford HP5 Plus 400 murni achromatic (kroma 0.000) dengan struktur grain perak kubik tajam."
         )
     )
 }

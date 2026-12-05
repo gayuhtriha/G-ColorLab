@@ -28,9 +28,18 @@ class GColorLabRepository(private val dao: GColorLabDao) {
     val savedEdits: Flow<List<SavedEditEntity>> = dao.observeSavedEdits()
 
     suspend fun ensureSeeded() {
+        val builtIns = CuratedCameraProfiles.builtInTargetProfiles()
         val existingTargets = dao.getAllTargetProfilesOnce()
         if (existingTargets.isEmpty()) {
-            dao.upsertTargetProfiles(CuratedCameraProfiles.builtInTargetProfiles())
+            dao.upsertTargetProfiles(builtIns)
+        } else {
+            // Non-destructive incremental seeding: insert any newly added factory presets (e.g. Kodak/Ilford)
+            // while keeping existing user-enriched built-ins and custom recipes 100% untouched.
+            val existingIds = existingTargets.map { it.id }.toSet()
+            val missingBuiltIns = builtIns.filter { it.id !in existingIds }
+            if (missingBuiltIns.isNotEmpty()) {
+                dao.upsertTargetProfiles(missingBuiltIns)
+            }
         }
         val existingSources = dao.getAllSourceProfilesOnce()
         if (existingSources.isEmpty()) {
@@ -176,9 +185,13 @@ class GColorLabRepository(private val dao: GColorLabDao) {
 
         val coveredLenses = countNonZeroEntries(lensJson)
         val coveredLights = countNonZeroEntries(lightJson)
+        val sampleProgress = min(
+            48,
+            (kotlin.math.ln(1.0 + totalCount.toDouble()) * 11.5).roundToInt() + min(16, totalCount / 3)
+        )
         val maturity = min(
             100,
-            20 + min(45, totalCount * 5) + coveredLenses * 7 + coveredLights * 4 + (if (aiResult != null) 8 else 0)
+            20 + sampleProgress + coveredLenses * 6 + coveredLights * 4 + (if (aiResult != null) 8 else 0)
         )
 
         val base = existing ?: SourceSensorDnaEntity(
@@ -283,6 +296,8 @@ class GColorLabRepository(private val dao: GColorLabDao) {
             CameraBrandSystem.RICOH_GR -> SensorTextureType.RICOH_SLIDE_GRIT
             CameraBrandSystem.FUJIFILM -> SensorTextureType.FUJI_XTRANS_6X6
             CameraBrandSystem.HASSELBLAD -> SensorTextureType.HASSELBLAD_PURE_16BIT
+            CameraBrandSystem.KODAK -> SensorTextureType.KODAK_PORTRA_TGRAIN
+            CameraBrandSystem.ILFORD -> SensorTextureType.ILFORD_HP5_CUBIC_400
             CameraBrandSystem.CUSTOM_USER -> SensorTextureType.LEICA_FINE_CMOS
         }
 

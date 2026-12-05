@@ -21,15 +21,18 @@ import com.example.data.PersonalTasteEntity
 import com.example.data.SavedEditEntity
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
+import com.example.engine.BatchCalibrationAggregator
 import com.example.engine.CapturedLensMetadata
 import com.example.engine.DeviceCapabilities
 import com.example.engine.DeviceCapabilityResolver
+import com.example.engine.IndexedSampleTelemetry
 import com.example.engine.OklabAndStatsAnalyzer
 import com.example.engine.SixStageOpticalEngine
 import com.example.model.CameraAspectMode
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
 import com.example.model.ExifInspectionResult
+import com.example.model.ImageOpticalStats
 import com.example.model.LightingBucket
 import com.example.model.SubLensCategory
 import com.google.firebase.ai.type.QuotaExceededException
@@ -38,6 +41,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -72,7 +76,11 @@ data class SampleCameraGroup(
 
 sealed interface CalibrationUiState {
     data object Idle : CalibrationUiState
-    data class Running(val stepMessage: String) : CalibrationUiState
+    data class Running(
+        val stepMessage: String,
+        val processedCount: Int = 0,
+        val totalCount: Int = 0
+    ) : CalibrationUiState
     data class Success(val message: String, val aiWarning: String? = null) : CalibrationUiState
     data class Error(val message: String) : CalibrationUiState
 }
@@ -86,6 +94,8 @@ sealed interface GenerativeFilmUiState {
 
 data class EditorState(
     val sourceUri: Uri? = null,
+    val sessionQueueUris: List<Uri> = emptyList(),
+    val activeQueueIndex: Int = 0,
     val originalPreviewBitmap: Bitmap? = null,
     val renderedPreviewBitmap: Bitmap? = null,
     val isRenderingPreview: Boolean = false,
@@ -103,6 +113,9 @@ data class EditorState(
     val generativeState: GenerativeFilmUiState = GenerativeFilmUiState.Idle,
     val showGenerativeOutput: Boolean = false,
     val isExportingMaster: Boolean = false,
+    val isBatchExporting: Boolean = false,
+    val batchExportCompleted: Int = 0,
+    val batchExportTotal: Int = 0,
     val statusBanner: String? = null
 )
 
@@ -169,6 +182,8 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     val vaultMessage: StateFlow<String?> = _vaultMessage.asStateFlow()
 
     private var previewRenderJob: Job? = null
+    private var calibrationJob: Job? = null
+    private var batchExportJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -315,7 +330,44 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         _editorState.update { it.copy(showGenerativeOutput = showGen) }
     }
 
+    fun loadPhotosIntoEditor(uris: List<Uri>, openEditorTab: Boolean = true) {
+        if (uris.isEmpty()) return
+        val queue = if (uris.size > 1) uris else emptyList()
+        loadSingleUriIntoEditorInternal(
+            uri = uris.first(),
+            sessionQueue = queue,
+            queueIndex = 0,
+            openEditorTab = openEditorTab
+        )
+    }
+
     fun loadPhotoIntoEditor(uri: Uri, openEditorTab: Boolean = true) {
+        loadSingleUriIntoEditorInternal(
+            uri = uri,
+            sessionQueue = emptyList(),
+            queueIndex = 0,
+            openEditorTab = openEditorTab
+        )
+    }
+
+    fun selectQueuePhoto(index: Int) {
+        val queue = _editorState.value.sessionQueueUris
+        if (index !in queue.indices) return
+        if (index == _editorState.value.activeQueueIndex && _editorState.value.sourceUri == queue[index]) return
+        loadSingleUriIntoEditorInternal(
+            uri = queue[index],
+            sessionQueue = queue,
+            queueIndex = index,
+            openEditorTab = false
+        )
+    }
+
+    private fun loadSingleUriIntoEditorInternal(
+        uri: Uri,
+        sessionQueue: List<Uri>,
+        queueIndex: Int,
+        openEditorTab: Boolean
+    ) {
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             val caps = resolveCapabilitiesSync()
@@ -328,10 +380,18 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 preferWideGamutP3 = caps.supportsWideColorGamutP3
             ) ?: return@launch
 
+            val queueBadge = if (sessionQueue.size > 1) {
+                " [Antrean ${queueIndex + 1}/${sessionQueue.size}]"
+            } else {
+                ""
+            }
+
             _selectedSourceId.value = matchedSource.id
             _editorState.update { state ->
                 state.copy(
                     sourceUri = uri,
+                    sessionQueueUris = sessionQueue,
+                    activeQueueIndex = queueIndex,
                     originalPreviewBitmap = bmp,
                     exifInfo = exif,
                     isExactSourceMatch = isExact,
@@ -340,9 +400,9 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     sceneAiNote = null,
                     sceneAiError = null,
                     statusBanner = if (isExact) {
-                        "EXIF Cocok: ${matchedSource.profileName} • ${exif.subLens.shortTag} (${caps.computeTier.badgeLabel})"
+                        "EXIF Cocok: ${matchedSource.profileName} • ${exif.subLens.shortTag} (${caps.computeTier.badgeLabel})$queueBadge"
                     } else {
-                        "Sumber terdeteksi: ${exif.displaySourceLabel} (${exif.subLens.shortTag}). Kalibrasi di DNA Lab untuk presisi penuh."
+                        "Sumber terdeteksi: ${exif.displaySourceLabel} (${exif.subLens.shortTag})$queueBadge. Kalibrasi di DNA Lab untuk presisi penuh."
                     }
                 )
             }
@@ -427,111 +487,70 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Multi-Pipeline Gallery Sample Grouping & Lifelong Calibration ---
+    fun cancelCalibrationBatch() {
+        calibrationJob?.cancel()
+        calibrationJob = null
+        _calibrationState.value = CalibrationUiState.Idle
+    }
+
+    // --- High-Volume Multi-Select Batch Grouping & Anti-OOM Streaming Calibration (20-50 Photos) ---
     fun inspectGallerySamplesForSourceDna(uris: List<Uri>) {
         if (uris.isEmpty()) return
         val ctx = getApplication<Application>()
-        viewModelScope.launch(Dispatchers.IO) {
-            val rawInspected = uris.map { uri -> uri to ExifAndVaultManager.inspectUri(ctx, uri) }
-            val groups = rawInspected.groupBy { it.second.exifSignatureKey }.map { (sig, list) ->
-                val refinedList = refineBatchSubLensClassification(list)
-                val firstExif = refinedList.first().second
-                val lenses = refinedList.map { it.second.subLens.shortTag }.distinct().joinToString(", ")
-                SampleCameraGroup(
-                    signatureKey = sig,
-                    displayLabel = firstExif.displaySourceLabel,
-                    isInternalPipeline = firstExif.isInternalLockedPipeline,
-                    uris = refinedList.map { it.first },
-                    lensSummary = lenses
+        calibrationJob?.cancel()
+        calibrationJob = viewModelScope.launch {
+            try {
+                val totalSelected = uris.size
+                _calibrationState.value = CalibrationUiState.Running(
+                    stepMessage = "Memindai EXIF, pipeline kamera & sub-lensa (0 / $totalSelected)...",
+                    processedCount = 0,
+                    totalCount = totalSelected
                 )
-            }
-            _detectedSampleGroups.value = groups
-            if (groups.size == 1) {
-                calibrateSourceGroup(groups.first())
+
+                val groups = withContext(Dispatchers.IO) {
+                    val rawInspected = ArrayList<Pair<Uri, ExifInspectionResult>>(totalSelected)
+                    uris.forEachIndexed { idx, uri ->
+                        ensureActive()
+                        val exif = ExifAndVaultManager.inspectUri(ctx, uri)
+                        rawInspected.add(uri to exif)
+                        _calibrationState.value = CalibrationUiState.Running(
+                            stepMessage = "Memindai EXIF sampel ${idx + 1} / $totalSelected • ${exif.displaySourceLabel} (${exif.subLens.shortTag})...",
+                            processedCount = idx + 1,
+                            totalCount = totalSelected
+                        )
+                    }
+                    rawInspected.groupBy { it.second.exifSignatureKey }.map { (sig, list) ->
+                        val refinedList = refineBatchSubLensClassification(list)
+                        val firstExif = refinedList.first().second
+                        val lenses = refinedList.map { it.second.subLens.shortTag }.distinct().joinToString(", ")
+                        SampleCameraGroup(
+                            signatureKey = sig,
+                            displayLabel = firstExif.displaySourceLabel,
+                            isInternalPipeline = firstExif.isInternalLockedPipeline,
+                            uris = refinedList.map { it.first },
+                            lensSummary = lenses
+                        )
+                    }
+                }
+
+                _detectedSampleGroups.value = groups
+                runSequentialSourceGroupsCalibration(groups)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Batch EXIF inspection/calibration failed", e)
+                _calibrationState.value = CalibrationUiState.Error(
+                    e.localizedMessage ?: "Gagal memproses batch sampel sensor."
+                )
             }
         }
     }
 
     fun calibrateSourceGroup(group: SampleCameraGroup) {
-        val ctx = getApplication<Application>()
-        viewModelScope.launch {
-            _calibrationState.value = CalibrationUiState.Running(
-                "Mengekstrak statistik Oklab 12-pita, Halo Overshoot & EXIF sub-lensa (${group.uris.size} foto)..."
-            )
+        calibrationJob?.cancel()
+        calibrationJob = viewModelScope.launch {
             try {
-                val (pairs, sampleBitmaps) = withContext(Dispatchers.Default) {
-                    val inspectedBatch = refineBatchSubLensClassification(
-                        group.uris.map { uri ->
-                            uri to ExifAndVaultManager.inspectUri(ctx, uri, forceInternalPipeline = group.isInternalPipeline)
-                        }
-                    )
-                    val statPairs = mutableListOf<Pair<ExifInspectionResult, com.example.model.ImageOpticalStats>>()
-                    val aiBmps = mutableListOf<Bitmap>()
-                    inspectedBatch.forEachIndexed { idx, (uri, exif) ->
-                        val bmp = ExifAndVaultManager.loadOrientedBitmap(ctx, uri, maxDimension = 768)
-                        if (bmp != null) {
-                            val stats = OklabAndStatsAnalyzer.analyzeBitmap(bmp)
-                            statPairs.add(exif to stats)
-                            if (idx < 4) aiBmps.add(bmp) else bmp.recycle()
-                        }
-                    }
-                    statPairs to aiBmps
-                }
-
-                if (pairs.isEmpty()) {
-                    _calibrationState.value = CalibrationUiState.Error("Gagal membaca piksel foto sampel.")
-                    return@launch
-                }
-
-                _calibrationState.value = CalibrationUiState.Running(
-                    "Menyuling kalibrasi mandiri ISP & elipsoid kulit 3D via Gemini AI ke database lokal..."
-                )
-
-                var aiWarning: String? = null
-                val aiDistilled = try {
-                    val avgHf = pairs.map { it.second.hfSharpnessIndex }.average()
-                    val avgHalo = pairs.map { it.second.haloOvershootIndex }.average()
-                    val avgMicro = pairs.map { it.second.microVarianceDeficit }.average()
-                    val avgL = pairs.map { it.second.oklabMeanL }.average()
-                    val summary = String.format(
-                        Locale.US,
-                        "Samples=%d, OklabMeanL=%.2f, HF=%.2f, HaloOvershoot=%.2f, MicroVarDeficit=%.2f",
-                        pairs.size,
-                        avgL,
-                        avgHf,
-                        avgHalo,
-                        avgMicro
-                    )
-                    aiService.distillSourceSensorDna(sampleBitmaps, group.displayLabel, summary)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "AI distillation warning during source calibration", e)
-                    aiWarning = "Distilasi AI dilewati (${e.localizedMessage ?: "offline/gangguan"}); metrik fisik ISP & Oklab 12-pita lokal berhasil disimpan penuh."
-                    null
-                } finally {
-                    sampleBitmaps.forEach { if (!it.isRecycled) it.recycle() }
-                }
-
-                val savedProfile = withContext(Dispatchers.IO) {
-                    val merged = repository.mergeSourceCalibrationBatch(
-                        signatureKey = group.signatureKey,
-                        displayLabel = group.displayLabel,
-                        isInternalPipeline = group.isInternalPipeline,
-                        sampleStats = pairs,
-                        aiResult = aiDistilled
-                    )
-                    repository.setActiveSource(merged.id)
-                    merged
-                }
-
-                _selectedSourceId.value = savedProfile.id
-                _detectedSampleGroups.update { list -> list.filterNot { it.signatureKey == group.signatureKey } }
-                _calibrationState.value = CalibrationUiState.Success(
-                    message = "${savedProfile.profileName} diperbarui! Total ${savedProfile.sampleCount} sampel • Skor Presisi ${savedProfile.maturityScore}%.",
-                    aiWarning = aiWarning
-                )
-                schedulePreviewRender(immediate = true)
+                runSequentialSourceGroupsCalibration(listOf(group))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -541,7 +560,168 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Target Camera Reference Lab (Scene-Normalized Learning from real Leica / Fuji / Ricoh / Hasselblad photos) ---
+    private suspend fun runSequentialSourceGroupsCalibration(groups: List<SampleCameraGroup>) {
+        if (groups.isEmpty()) return
+        val ctx = getApplication<Application>()
+        val grandTotalPhotos = groups.sumOf { it.uris.size }.coerceAtLeast(1)
+        var globalProcessed = 0
+        val completedProfiles = mutableListOf<SourceSensorDnaEntity>()
+        val aiWarnings = mutableListOf<String>()
+
+        for ((groupIndex, group) in groups.withIndex()) {
+            val groupPrefix = if (groups.size > 1) {
+                "[Grup ${groupIndex + 1}/${groups.size}: ${group.displayLabel}] "
+            } else {
+                ""
+            }
+
+            // 1. Sequential Subsampled Streaming Decode (1 Bitmap in RAM at a time -> Analyze -> Immediately Recycle)
+            data class StreamedSourceSample(
+                val uri: Uri,
+                val exif: ExifInspectionResult,
+                val stats: ImageOpticalStats
+            )
+
+            val streamedSamples = withContext(Dispatchers.Default) {
+                val inspectedBatch = refineBatchSubLensClassification(
+                    group.uris.map { uri ->
+                        ensureActive()
+                        uri to ExifAndVaultManager.inspectUri(
+                            ctx,
+                            uri,
+                            forceInternalPipeline = group.isInternalPipeline
+                        )
+                    }
+                )
+                val analyzed = ArrayList<StreamedSourceSample>(inspectedBatch.size)
+                inspectedBatch.forEach { (uri, exif) ->
+                    ensureActive()
+                    globalProcessed++
+                    _calibrationState.value = CalibrationUiState.Running(
+                        stepMessage = "${groupPrefix}Menganalisis sampel $globalProcessed / $grandTotalPhotos • Membaca EXIF, Lensa (${exif.subLens.shortTag}) & Oklab...",
+                        processedCount = globalProcessed,
+                        totalCount = grandTotalPhotos
+                    )
+                    val subsampledBmp = ExifAndVaultManager.loadOrientedBitmap(ctx, uri, maxDimension = 896)
+                    if (subsampledBmp != null) {
+                        try {
+                            val st = OklabAndStatsAnalyzer.analyzeBitmap(subsampledBmp)
+                            analyzed.add(StreamedSourceSample(uri, exif, st))
+                        } finally {
+                            if (!subsampledBmp.isRecycled) {
+                                subsampledBmp.recycle()
+                            }
+                        }
+                    }
+                }
+                analyzed
+            }
+
+            if (streamedSamples.isEmpty()) {
+                continue
+            }
+
+            // 2. Stratified Representative Medoid Selection (<= 6 photos + 100% N-photo aggregated telemetry)
+            val existingCount = withContext(Dispatchers.IO) {
+                val ex = if (group.isInternalPipeline) {
+                    database.dao().findInternalCameraProfile()
+                } else {
+                    database.dao().findSourceBySignature(group.signatureKey)
+                }
+                ex?.sampleCount ?: 0
+            }
+
+            val indexedTelemetry = streamedSamples.mapIndexed { idx, s ->
+                IndexedSampleTelemetry(
+                    sampleIndex = idx,
+                    subLens = s.exif.subLens,
+                    lighting = s.exif.detectedLighting,
+                    stats = s.stats
+                )
+            }
+            val batchSummary = BatchCalibrationAggregator.selectStratifiedMedoids(
+                samples = indexedTelemetry,
+                maxMedoids = BatchCalibrationAggregator.MAX_AI_MEDOID_IMAGES,
+                priorSampleCount = existingCount,
+                hasAiDistillation = true
+            )
+
+            _calibrationState.value = CalibrationUiState.Running(
+                stepMessage = "${groupPrefix}Menyuling ${batchSummary.selectedMedoidIndices.size} medoid representatif (dari ${streamedSamples.size} foto) via Gemini AI...",
+                processedCount = globalProcessed,
+                totalCount = grandTotalPhotos
+            )
+
+            // Decode ONLY the <= 6 selected medoids at 640px right before AI inference and recycle immediately
+            val medoidBitmaps = mutableListOf<Bitmap>()
+            val aiDistilled = try {
+                withContext(Dispatchers.IO) {
+                    for (medoidIdx in batchSummary.selectedMedoidIndices) {
+                        ensureActive()
+                        val medoidUri = streamedSamples[medoidIdx].uri
+                        ExifAndVaultManager.loadOrientedBitmap(ctx, medoidUri, maxDimension = 640)?.let {
+                            medoidBitmaps.add(it)
+                        }
+                    }
+                }
+                aiService.distillSourceSensorDna(
+                    sampleBitmaps = medoidBitmaps,
+                    cameraLabel = group.displayLabel,
+                    localStatsSummary = batchSummary.telemetryPromptText
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI distillation warning during source batch calibration", e)
+                aiWarnings.add(
+                    "${group.displayLabel}: distilasi AI dilewati (${e.localizedMessage ?: "offline/gangguan"}), 100% statistik fisik Oklab 12-pita disimpan."
+                )
+                null
+            } finally {
+                medoidBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            }
+
+            val statPairs = streamedSamples.map { it.exif to it.stats }
+            val savedProfile = withContext(Dispatchers.IO) {
+                val merged = repository.mergeSourceCalibrationBatch(
+                    signatureKey = group.signatureKey,
+                    displayLabel = group.displayLabel,
+                    isInternalPipeline = group.isInternalPipeline,
+                    sampleStats = statPairs,
+                    aiResult = aiDistilled
+                )
+                repository.setActiveSource(merged.id)
+                merged
+            }
+
+            completedProfiles.add(savedProfile)
+            _selectedSourceId.value = savedProfile.id
+            _detectedSampleGroups.update { list -> list.filterNot { it.signatureKey == group.signatureKey } }
+        }
+
+        if (completedProfiles.isEmpty()) {
+            _calibrationState.value = CalibrationUiState.Error("Gagal membaca piksel foto sampel.")
+            return
+        }
+
+        val successMessage = if (completedProfiles.size == 1) {
+            val p = completedProfiles.first()
+            "${p.profileName} diperbarui! Total kumulatif ${p.sampleCount} sampel • Skor Presisi ${p.maturityScore}%."
+        } else {
+            val details = completedProfiles.joinToString(" • ") {
+                "${it.profileName} (${it.sampleCount} sampel, Presisi ${it.maturityScore}%)"
+            }
+            "Auto-Grouping selesai (${completedProfiles.size} pipeline kamera terpisah): $details"
+        }
+
+        _calibrationState.value = CalibrationUiState.Success(
+            message = successMessage,
+            aiWarning = aiWarnings.distinct().joinToString(" | ").ifBlank { null }
+        )
+        schedulePreviewRender(immediate = true)
+    }
+
+    // --- Target Camera Reference Lab (Scene-Normalized Streaming Learning for 1-50 Reference Photos) ---
     fun calibrateTargetCameraReferences(
         uris: List<Uri>,
         brand: CameraBrandSystem,
@@ -550,44 +730,82 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         if (uris.isEmpty()) return
         val ctx = getApplication<Application>()
-        viewModelScope.launch {
+        calibrationJob?.cancel()
+        calibrationJob = viewModelScope.launch {
+            val totalRefs = uris.size
             _calibrationState.value = CalibrationUiState.Running(
-                "Membedah distribusi Oklab ter-regularisasi & cross-talk 12-pita dari ${uris.size} foto referensi ${brand.displayName}..."
+                stepMessage = "Memulai ekstraksi Oklab ter-regularisasi (0 / $totalRefs foto ${brand.displayName})...",
+                processedCount = 0,
+                totalCount = totalRefs
             )
             try {
-                val (statsList, aiBmps) = withContext(Dispatchers.Default) {
-                    val st = mutableListOf<com.example.model.ImageOpticalStats>()
-                    val bmps = mutableListOf<Bitmap>()
+                // 1. Sequential Subsampled Streaming Decode (Zero OOM for 20-50 reference photos)
+                val analyzedPairs = withContext(Dispatchers.Default) {
+                    val list = ArrayList<Pair<Uri, ImageOpticalStats>>(totalRefs)
                     uris.forEachIndexed { idx, uri ->
-                        val bmp = ExifAndVaultManager.loadOrientedBitmap(ctx, uri, maxDimension = 768)
-                        if (bmp != null) {
-                            st.add(OklabAndStatsAnalyzer.analyzeBitmap(bmp))
-                            if (idx < 4) bmps.add(bmp) else bmp.recycle()
+                        ensureActive()
+                        _calibrationState.value = CalibrationUiState.Running(
+                            stepMessage = "Menganalisis referensi ${idx + 1} / $totalRefs • Oklab & Cross-Talk 12-Pita (${brand.displayName})...",
+                            processedCount = idx + 1,
+                            totalCount = totalRefs
+                        )
+                        val subsampledBmp = ExifAndVaultManager.loadOrientedBitmap(ctx, uri, maxDimension = 896)
+                        if (subsampledBmp != null) {
+                            try {
+                                list.add(uri to OklabAndStatsAnalyzer.analyzeBitmap(subsampledBmp))
+                            } finally {
+                                if (!subsampledBmp.isRecycled) {
+                                    subsampledBmp.recycle()
+                                }
+                            }
                         }
                     }
-                    st to bmps
+                    list
                 }
 
-                if (statsList.isEmpty()) {
+                if (analyzedPairs.isEmpty()) {
                     _calibrationState.value = CalibrationUiState.Error("Tidak dapat membaca foto referensi.")
                     return@launch
                 }
 
-                _calibrationState.value = CalibrationUiState.Running(
-                    "Menyuling tanda tangan optik bebas bias cahaya ${brand.displayName} via Gemini AI..."
+                val statsList = analyzedPairs.map { it.second }
+                val batchSummary = BatchCalibrationAggregator.selectTargetReferenceMedoids(
+                    statsList = statsList,
+                    maxMedoids = BatchCalibrationAggregator.MAX_AI_MEDOID_IMAGES
                 )
 
+                _calibrationState.value = CalibrationUiState.Running(
+                    stepMessage = "Menyuling ${batchSummary.selectedMedoidIndices.size} medoid adegan (dari ${statsList.size} referensi ${brand.displayName}) via Gemini AI...",
+                    processedCount = totalRefs,
+                    totalCount = totalRefs
+                )
+
+                val medoidBmps = mutableListOf<Bitmap>()
                 var aiWarn: String? = null
                 val aiTarget = try {
-                    aiService.distillTargetCameraReference(aiBmps, brand, statsList)
+                    withContext(Dispatchers.IO) {
+                        for (medoidIdx in batchSummary.selectedMedoidIndices) {
+                            ensureActive()
+                            val medoidUri = analyzedPairs[medoidIdx].first
+                            ExifAndVaultManager.loadOrientedBitmap(ctx, medoidUri, maxDimension = 640)?.let {
+                                medoidBmps.add(it)
+                            }
+                        }
+                    }
+                    aiService.distillTargetCameraReference(
+                        referenceBitmaps = medoidBmps,
+                        brandSystem = brand,
+                        localStats = statsList,
+                        aggregatedTelemetrySummary = batchSummary.telemetryPromptText
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Target AI distillation warning", e)
-                    aiWarn = "Analisis AI dilewati (${e.localizedMessage ?: "gangguan jaringan"}); ekstraksi matriks Oklab 12-pita ter-regularisasi berhasil disimpan."
+                    aiWarn = "Analisis AI dilewati (${e.localizedMessage ?: "gangguan jaringan"}); ekstraksi matriks Oklab 12-pita dari ${statsList.size} foto berhasil disimpan."
                     null
                 } finally {
-                    aiBmps.forEach { if (!it.isRecycled) it.recycle() }
+                    medoidBmps.forEach { if (!it.isRecycled) it.recycle() }
                 }
 
                 val savedTarget = withContext(Dispatchers.IO) {
@@ -602,7 +820,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
                 selectTargetProfile(savedTarget)
                 _calibrationState.value = CalibrationUiState.Success(
-                    message = "Target DNA '${savedTarget.name}' siap digunakan (${savedTarget.referenceSampleCount} sampel referensi)!",
+                    message = "Target DNA '${savedTarget.name}' siap digunakan (${savedTarget.referenceSampleCount} sampel referensi kumulatif)!",
                     aiWarning = aiWarn
                 )
             } catch (e: CancellationException) {
@@ -931,6 +1149,133 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 Log.e(TAG, "Master export failed", e)
                 _editorState.update {
                     it.copy(isExportingMaster = false, statusBanner = "Ekspor gagal: ${e.localizedMessage}")
+                }
+            }
+        }
+    }
+
+    fun cancelBatchExport() {
+        batchExportJob?.cancel()
+        batchExportJob = null
+        _editorState.update {
+            it.copy(
+                isBatchExporting = false,
+                statusBanner = "Batch ekspor dihentikan (${it.batchExportCompleted}/${it.batchExportTotal} foto telah tersimpan)."
+            )
+        }
+    }
+
+    /**
+     * Sequential Anti-OOM Master Batch Export for the active Session Filmstrip Queue (up to 50 photos).
+     * Processes one full-resolution photo at a time, matching EXIF Source DNA per frame and recycling
+     * full-res bitmaps immediately before advancing to the next photo.
+     */
+    fun exportBatchQueueToGallery() {
+        val ctx = getApplication<Application>()
+        val stateSnapshot = _editorState.value
+        val queue = stateSnapshot.sessionQueueUris
+        if (queue.isEmpty() || stateSnapshot.isBatchExporting) return
+
+        val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
+            ?: CuratedCameraProfiles.builtInTargetProfiles().first()
+        val sliders = stateSnapshot.sliders
+
+        batchExportJob?.cancel()
+        batchExportJob = viewModelScope.launch {
+            _editorState.update {
+                it.copy(
+                    isBatchExporting = true,
+                    batchExportCompleted = 0,
+                    batchExportTotal = queue.size,
+                    statusBanner = "Menjalankan Batch Export ${tgt.name} (0 / ${queue.size})..."
+                )
+            }
+            var savedCount = 0
+            try {
+                val caps = withContext(Dispatchers.Default) { resolveCapabilitiesSync() }
+                val maxExportEdge = caps.computeTier.maxExportEdgePx
+
+                withContext(Dispatchers.IO) {
+                    queue.forEachIndexed { idx, uri ->
+                        ensureActive()
+                        val itemExif = ExifAndVaultManager.inspectUri(ctx, uri)
+                        val (matchedSrc, _) = repository.matchOrRecommendSourceProfile(itemExif)
+
+                        val fullInput = ExifAndVaultManager.loadOrientedBitmap(
+                            context = ctx,
+                            uri = uri,
+                            maxDimension = maxExportEdge,
+                            preferWideGamutP3 = caps.supportsWideColorGamutP3
+                        )
+                        if (fullInput != null) {
+                            var processed: Bitmap? = null
+                            try {
+                                processed = withContext(Dispatchers.Default) {
+                                    SixStageOpticalEngine.processBitmap(
+                                        input = fullInput,
+                                        sourceDna = matchedSrc,
+                                        targetDna = tgt,
+                                        sliders = sliders,
+                                        exifInfo = itemExif,
+                                        personalTaste = personalTaste.value,
+                                        includeExhibitionFrame = sliders.opticalFrameStamp,
+                                        capabilities = caps
+                                    )
+                                }
+                            } finally {
+                                if (!fullInput.isRecycled) fullInput.recycle()
+                            }
+
+                            if (processed != null) {
+                                try {
+                                    val savedUri = ExifAndVaultManager.saveMasterJpegToGallery(
+                                        context = ctx,
+                                        bitmap = processed,
+                                        targetProfileName = tgt.name,
+                                        exifInfo = itemExif,
+                                        isInternalCapture = itemExif.isInternalLockedPipeline,
+                                        preferWideGamutP3 = caps.supportsWideColorGamutP3
+                                    )
+                                    if (savedUri != null) {
+                                        savedCount++
+                                        repository.recordUserTasteAndHistory(
+                                            outputUri = savedUri.toString(),
+                                            sourceProfile = matchedSrc,
+                                            targetProfile = tgt,
+                                            exifInfo = itemExif,
+                                            sliders = sliders
+                                        )
+                                    }
+                                } finally {
+                                    if (!processed.isRecycled) processed.recycle()
+                                }
+                            }
+                        }
+
+                        _editorState.update {
+                            it.copy(
+                                batchExportCompleted = idx + 1,
+                                statusBanner = "Batch Export ${tgt.name}: ${idx + 1} / ${queue.size} selesai..."
+                            )
+                        }
+                    }
+                }
+
+                _editorState.update {
+                    it.copy(
+                        isBatchExporting = false,
+                        statusBanner = "Batch Export selesai: $savedCount / ${queue.size} Master JPEG 100% (${tgt.name}) tersimpan di Galeri!"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Batch export failed", e)
+                _editorState.update {
+                    it.copy(
+                        isBatchExporting = false,
+                        statusBanner = "Batch ekspor terhenti ($savedCount/${queue.size} tersimpan): ${e.localizedMessage}"
+                    )
                 }
             }
         }

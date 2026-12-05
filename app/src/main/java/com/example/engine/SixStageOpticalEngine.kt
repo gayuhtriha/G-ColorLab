@@ -416,6 +416,67 @@ object SixStageOpticalEngine {
             input.getPixels(pixels, 0, tileW, padX0, padY0, tileW, tileH)
         }
 
+        var gainmapMask: FloatArray? = null
+        if (hasUltraHdr && p.effHalation > 0.02f) {
+            val srgbLut = OklabAndStatsAnalyzer.SRGB_TO_LINEAR
+            val baseLumTmp = FloatArray(n)
+            for (i in 0 until n) {
+                val px = pixels[i]
+                val r = srgbLut[(px shr 16) and 0xFF] * p.rGain
+                val g = srgbLut[(px shr 8) and 0xFF] * p.gGain
+                val b = srgbLut[px and 0xFF] * p.bGain
+                baseLumTmp[i] = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            }
+            val candidateMask = FloatArray(n)
+            val ok = synchronized(input) {
+                UltraHdrGainmapHelper.extractTileGainmapHalationMask(
+                    fullBitmap = input,
+                    baseLumTile = baseLumTmp,
+                    padX0 = padX0,
+                    padY0 = padY0,
+                    tileW = tileW,
+                    tileH = tileH,
+                    outMask = candidateMask
+                )
+            }
+            if (ok) {
+                gainmapMask = candidateMask
+            }
+        }
+
+        return processArgbPixelsCpu(
+            pixels = pixels,
+            tileW = tileW,
+            tileH = tileH,
+            p = p,
+            coreX0 = coreX0,
+            coreY0 = coreY0,
+            coreW = coreW,
+            coreH = coreH,
+            padX0 = padX0,
+            padY0 = padY0,
+            externalHalationMask = gainmapMask
+        )
+    }
+
+    /**
+     * Pure deterministic 6-Stage CPU tile kernel operating directly on ARGB_8888 pixels.
+     * Shared by the multi-threaded tiled Bitmap pipeline and headless JVM unit tests.
+     */
+    fun processArgbPixelsCpu(
+        pixels: IntArray,
+        tileW: Int,
+        tileH: Int,
+        p: ResolvedOpticalParams,
+        coreX0: Int = 0,
+        coreY0: Int = 0,
+        coreW: Int = tileW,
+        coreH: Int = tileH,
+        padX0: Int = 0,
+        padY0: Int = 0,
+        externalHalationMask: FloatArray? = null
+    ): IntArray {
+        val n = tileW * tileH
         val linR = FloatArray(n)
         val linG = FloatArray(n)
         val linB = FloatArray(n)
@@ -441,26 +502,8 @@ object SixStageOpticalEngine {
 
         val halSpread = FloatArray(n)
         if (p.effHalation > 0.02f) {
-            val halMask = FloatArray(n)
-            val usedGainmap = if (hasUltraHdr) {
-                synchronized(input) {
-                    UltraHdrGainmapHelper.extractTileGainmapHalationMask(
-                        fullBitmap = input,
-                        baseLumTile = baseLum,
-                        padX0 = padX0,
-                        padY0 = padY0,
-                        tileW = tileW,
-                        tileH = tileH,
-                        outMask = halMask
-                    )
-                }
-            } else {
-                false
-            }
-            if (!usedGainmap) {
-                for (i in 0 until n) {
-                    halMask[i] = UltraHdrGainmapHelper.computeSdrLocalContrastHalation(baseLum[i], lumMed[i])
-                }
+            val halMask = externalHalationMask ?: FloatArray(n) { i ->
+                UltraHdrGainmapHelper.computeSdrLocalContrastHalation(baseLum[i], lumMed[i])
             }
             boxBlurSeparable(halMask, halSpread, tempBuf, tileW, tileH, p.rHalation)
         }
@@ -608,7 +651,8 @@ object SixStageOpticalEngine {
                 var lNorm = okL.coerceIn(0f, 1f)
                 lNorm = (lNorm - p.hdrDeFlatten * (1f - lNorm) * lNorm * 1.8f).coerceIn(0f, 1f)
                 val chromaPresence = (chroma / 0.14f).coerceIn(0f, 1.2f)
-                lNorm = (lNorm + tgtLumOff * chromaPresence * p.effStrength * (1f - skinWeight * 0.45f)).coerceIn(0f, 1f)
+                val skinLumDampen = if (p.isMono) 1f else (1f - skinWeight * 0.45f)
+                lNorm = (lNorm + tgtLumOff * chromaPresence * p.effStrength * skinLumDampen).coerceIn(0f, 1f)
 
                 val effToe = p.shadowToe * p.effStrength
                 if (effToe > 0.001f && lNorm < 0.55f) {
@@ -642,7 +686,17 @@ object SixStageOpticalEngine {
 
                 // Stage 6: Resolution-Invariant Spatially Correlated Micro-Texture + Micro-Variance Deficit Boost
                 if (p.effGrain > 0.02f) {
-                    val lumEnvelope = (4f * okL * (1f - okL)).coerceIn(0.08f, 1f)
+                    val lumEnvelope = when (p.textureType) {
+                        SensorTextureType.KODAK_PORTRA_TGRAIN -> {
+                            // Tabular T-Grain: gentle on highlights & skin transitions, velvety across midtones
+                            (3.6f * okL * (1f - okL)).coerceIn(0.06f, 0.88f) * (1f - skinWeight * 0.28f)
+                        }
+                        SensorTextureType.KODAK_GOLD_HALIDE -> {
+                            // 200 ASA consumer negative: slightly richer organic silver-halide texture in shadows & midtones
+                            ((4.1f * okL * (1f - okL)).coerceIn(0.10f, 1f) * (1f + zs * 0.18f)).coerceAtMost(1.08f)
+                        }
+                        else -> (4f * okL * (1f - okL)).coerceIn(0.08f, 1f)
+                    }
                     val antiPlasticBoost = 1f + p.antiPlasticShadowFactor * (zs + zm * 0.5f)
                     val gVal = evaluateResolutionInvariantGrain(globalX, globalY, p.grainCoordStep, p.textureType)
                     okL = (okL + gVal * p.effGrain * 0.082f * lumEnvelope * antiPlasticBoost).coerceIn(0f, 1f)
@@ -678,9 +732,9 @@ object SixStageOpticalEngine {
     }
 
     /**
-     * Evaluates continuous, tile-seamless, resolution-invariant correlated sensor grain at (globalX, globalY).
+     * Evaluates continuous, tile-seamless, resolution-invariant correlated sensor/emulsion grain at (globalX, globalY).
      */
-    private fun evaluateResolutionInvariantGrain(
+    internal fun evaluateResolutionInvariantGrain(
         globalX: Int,
         globalY: Int,
         grainCoordStep: Float,
@@ -718,6 +772,23 @@ object SixStageOpticalEngine {
                 v * (1f + abs(v) * 0.35f)
             }
             SensorTextureType.HASSELBLAD_PURE_16BIT -> crisp * 0.35f + smoothClump * 0.15f
+            SensorTextureType.KODAK_PORTRA_TGRAIN -> {
+                // Ultra-fine Tabular T-Grain emulsion: smooth flat-crystal overlap with soft harmonic micro-detail
+                val fineTabular = hashGaussianCoord(floor(sx * 1.35f).toInt(), floor(sy * 1.35f).toInt())
+                val raw = smoothClump * 0.70f + fineTabular * 0.24f
+                raw / (1f + abs(raw) * 0.22f)
+            }
+            SensorTextureType.KODAK_GOLD_HALIDE -> {
+                // Consumer 200 ASA color negative silver-halide dye clouds: warm organic mid/shadow texture
+                val coarseCloud = hashGaussianCoord(floor(sx * 0.68f).toInt(), floor(sy * 0.68f).toInt())
+                smoothClump * 0.68f + coarseCloud * 0.26f + crisp * 0.34f
+            }
+            SensorTextureType.ILFORD_HP5_CUBIC_400 -> {
+                // Pure 400 ASA monochrome cubic silver crystal clusters with crisp darkroom print micro-acutance
+                val microSilver = hashGaussianCoord(floor(sx * 2.15f).toInt(), floor(sy * 2.15f).toInt())
+                val v = crisp * 0.56f + smoothClump * 0.48f + microSilver * 0.28f
+                v * (1f + abs(v) * 0.28f)
+            }
         }
     }
 

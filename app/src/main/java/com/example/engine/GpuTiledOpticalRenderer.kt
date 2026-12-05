@@ -569,6 +569,9 @@ object GpuTiledOpticalRenderer {
             SensorTextureType.FUJI_XTRANS_6X6 -> 1
             SensorTextureType.RICOH_SLIDE_GRIT -> 2
             SensorTextureType.HASSELBLAD_PURE_16BIT -> 3
+            SensorTextureType.KODAK_PORTRA_TGRAIN -> 4
+            SensorTextureType.KODAK_GOLD_HALIDE -> 5
+            SensorTextureType.ILFORD_HP5_CUBIC_400 -> 6
         }
         GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uTextureMode"), texMode)
     }
@@ -833,8 +836,19 @@ float correlatedGrain(vec2 globalCoord) {
     } else if (uTextureMode == 2) {
         float v = smoothClump * 0.62 + crisp * 0.58;
         return v * (1.0 + abs(v) * 0.35);
-    } else {
+    } else if (uTextureMode == 3) {
         return crisp * 0.35 + smoothClump * 0.15;
+    } else if (uTextureMode == 4) {
+        float fineTabular = hashGaussian(floor(scaled * 1.35));
+        float raw = smoothClump * 0.70 + fineTabular * 0.24;
+        return raw / (1.0 + abs(raw) * 0.22);
+    } else if (uTextureMode == 5) {
+        float coarseCloud = hashGaussian(floor(scaled * 0.68));
+        return smoothClump * 0.68 + coarseCloud * 0.26 + crisp * 0.34;
+    } else {
+        float microSilver = hashGaussian(floor(scaled * 2.15));
+        float v = crisp * 0.56 + smoothClump * 0.48 + microSilver * 0.28;
+        return v * (1.0 + abs(v) * 0.28);
     }
 }
 
@@ -978,7 +992,8 @@ void main() {
     float lNorm = clamp(okL, 0.0, 1.0);
     lNorm = clamp(lNorm - uHdrDeFlatten * (1.0 - lNorm) * lNorm * 1.8, 0.0, 1.0);
     float chromaPresence = clamp(chroma / 0.14, 0.0, 1.2);
-    lNorm = clamp(lNorm + tgtLumOff * chromaPresence * uEffStrength * (1.0 - skinWeight * 0.45), 0.0, 1.0);
+    float skinLumDampen = (uIsMono == 1) ? 1.0 : (1.0 - skinWeight * 0.45);
+    lNorm = clamp(lNorm + tgtLumOff * chromaPresence * uEffStrength * skinLumDampen, 0.0, 1.0);
 
     float effToe = uShadowToe * uEffStrength;
     if (effToe > 0.001 && lNorm < 0.55) {
@@ -1013,7 +1028,14 @@ void main() {
 
     // Stage 6: Resolution-Invariant Spatially Correlated Micro-Texture + Micro-Variance Deficit Restoration
     if (uEffGrain > 0.02) {
-        float lumEnv = clamp(4.0 * okL * (1.0 - okL), 0.08, 1.0);
+        float lumEnv;
+        if (uTextureMode == 4) {
+            lumEnv = clamp(3.6 * okL * (1.0 - okL), 0.06, 0.88) * (1.0 - skinWeight * 0.28);
+        } else if (uTextureMode == 5) {
+            lumEnv = min(1.08, clamp(4.1 * okL * (1.0 - okL), 0.10, 1.0) * (1.0 + zs * 0.18));
+        } else {
+            lumEnv = clamp(4.0 * okL * (1.0 - okL), 0.08, 1.0);
+        }
         float antiPlastic = 1.0 + uAntiPlasticFactor * (zs + zm * 0.5);
         float gVal = correlatedGrain(globalPx);
         okL = clamp(okL + gVal * uEffGrain * 0.082 * lumEnv * antiPlastic, 0.0, 1.0);

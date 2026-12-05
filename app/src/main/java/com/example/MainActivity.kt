@@ -1,0 +1,285 @@
+package com.example
+
+import android.content.pm.ActivityInfo
+import android.os.Build
+import android.os.Bundle
+import android.view.Window
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.annotation.RequiresApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.DeviceCapabilityResolver
+import com.example.firebase.configureAppCheck
+import com.example.ui.screens.DarkroomEditorScreen
+import com.example.ui.screens.DnaLabScreen
+import com.example.ui.screens.LockedIspCameraScreen
+import com.example.ui.screens.StudioHubScreen
+import com.example.ui.theme.GColorLabTheme
+import com.example.viewmodel.AppTab
+import com.example.viewmodel.GColorLabViewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // STEP 1: Mandatory App Check configuration with launch intent before any UI or Firebase calls
+        configureAppCheck(this, intent)
+
+        // Enable Display P3 Wide Color Gamut window rendering dynamically on supported API 26+ displays
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val wideSupported = resources.configuration.let { cfg ->
+                Api26WindowColorModeHelper.enableWideGamutIfSupported(window, cfg.isScreenWideColorGamut)
+            }
+            if (!wideSupported) {
+                // Clean sRGB standard window mode
+            }
+        }
+
+        enableEdgeToEdge()
+
+        setContent {
+            GColorLabTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    GColorLabRootApp()
+                }
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private object Api26WindowColorModeHelper {
+        fun enableWideGamutIfSupported(window: Window, isWideGamutDisplay: Boolean): Boolean {
+            if (!isWideGamutDisplay) return false
+            return try {
+                window.colorMode = ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+}
+
+private data class NavDestination(
+    val tab: AppTab,
+    val labelRes: Int,
+    val filledIcon: ImageVector,
+    val outlinedIcon: ImageVector,
+    val tag: String
+)
+
+@Composable
+fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
+    val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
+    val dnaSubTab by viewModel.dnaLabSubTab.collectAsStateWithLifecycle()
+    val sourceProfiles by viewModel.sourceProfiles.collectAsStateWithLifecycle()
+    val targetProfiles by viewModel.targetProfiles.collectAsStateWithLifecycle()
+    val selectedSourceId by viewModel.selectedSourceId.collectAsStateWithLifecycle()
+    val selectedTargetId by viewModel.selectedTargetId.collectAsStateWithLifecycle()
+    val selectedBrand by viewModel.selectedBrandFilter.collectAsStateWithLifecycle()
+    val personalTaste by viewModel.personalTaste.collectAsStateWithLifecycle()
+    val savedEdits by viewModel.savedEdits.collectAsStateWithLifecycle()
+    val detectedGroups by viewModel.detectedSampleGroups.collectAsStateWithLifecycle()
+    val calibrationState by viewModel.calibrationState.collectAsStateWithLifecycle()
+    val cameraAspect by viewModel.cameraAspectMode.collectAsStateWithLifecycle()
+    val isCamCalibMode by viewModel.cameraCalibrationMode.collectAsStateWithLifecycle()
+    val isCapturing by viewModel.isCapturingPhoto.collectAsStateWithLifecycle()
+    val cameraFeedback by viewModel.cameraFeedback.collectAsStateWithLifecycle()
+    val editorState by viewModel.editorState.collectAsStateWithLifecycle()
+    val vaultMessage by viewModel.vaultMessage.collectAsStateWithLifecycle()
+
+    // BackHandler on secondary tabs returns cleanly to STUDIO_HUB
+    BackHandler(enabled = currentTab != AppTab.STUDIO_HUB) {
+        viewModel.selectTab(AppTab.STUDIO_HUB)
+    }
+
+    val destinations = listOf(
+        NavDestination(AppTab.STUDIO_HUB, R.string.nav_hub, Icons.Filled.Dashboard, Icons.Outlined.Dashboard, "nav_studio"),
+        NavDestination(AppTab.DNA_LAB, R.string.nav_dna_lab, Icons.Filled.Science, Icons.Outlined.Science, "nav_dna_lab"),
+        NavDestination(AppTab.LIVE_CAMERA, R.string.nav_camera, Icons.Filled.CameraAlt, Icons.Outlined.CameraAlt, "nav_camera"),
+        NavDestination(AppTab.DARKROOM_EDITOR, R.string.nav_darkroom, Icons.Filled.Tune, Icons.Outlined.Tune, "nav_darkroom")
+    )
+
+    val internalSource = sourceProfiles.firstOrNull {
+        it.pipelineType == "INTERNAL_LOCKED_CAMERA"
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 680.dp
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useNavigationRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ) {
+                        destinations.forEach { dest ->
+                            val selected = currentTab == dest.tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.filledIcon else dest.outlinedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.tag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useNavigationRail) {
+                    NavigationRail(
+                        modifier = Modifier.fillMaxHeight(),
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ) {
+                        destinations.forEach { dest ->
+                            val selected = currentTab == dest.tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.filledIcon else dest.outlinedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.tag)
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    when (currentTab) {
+                        AppTab.STUDIO_HUB -> StudioHubScreen(
+                            sourceProfiles = sourceProfiles,
+                            targetProfiles = targetProfiles,
+                            selectedSourceId = selectedSourceId,
+                            selectedTargetId = selectedTargetId,
+                            personalTaste = personalTaste,
+                            savedEdits = savedEdits,
+                            vaultMessage = vaultMessage,
+                            onDismissVaultMessage = viewModel::clearVaultMessage,
+                            onNavigateTab = viewModel::selectTab,
+                            onImportPhotoToEditor = { uri -> viewModel.loadPhotoIntoEditor(uri, openEditorTab = true) },
+                            onSelectTargetAndOpenEditor = { tgt ->
+                                viewModel.selectTargetProfile(tgt)
+                                viewModel.selectTab(AppTab.DARKROOM_EDITOR)
+                            },
+                            onExportVault = viewModel::exportGclabVaultToUri,
+                            onImportVault = viewModel::importGclabVaultFromUri
+                        )
+
+                        AppTab.DNA_LAB -> DnaLabScreen(
+                            subTab = dnaSubTab,
+                            sourceProfiles = sourceProfiles,
+                            targetProfiles = targetProfiles,
+                            selectedSourceId = selectedSourceId,
+                            detectedGroups = detectedGroups,
+                            calibrationState = calibrationState,
+                            onSelectSubTab = viewModel::selectDnaLabSubTab,
+                            onSelectActiveSource = viewModel::selectSourceProfile,
+                            onOpenCameraInternalCalibration = viewModel::openCameraForInternalCalibration,
+                            onPickSourceGallerySamples = viewModel::inspectGallerySamplesForSourceDna,
+                            onCalibrateDetectedGroup = viewModel::calibrateSourceGroup,
+                            onPickTargetReferenceSamples = viewModel::calibrateTargetCameraReferences,
+                            onDeleteCustomTarget = viewModel::deleteCustomTarget
+                        )
+
+                        AppTab.LIVE_CAMERA -> LockedIspCameraScreen(
+                            internalSourceDna = internalSource,
+                            targetProfiles = targetProfiles,
+                            selectedTargetId = selectedTargetId,
+                            aspectMode = cameraAspect,
+                            isCalibrationMode = isCamCalibMode,
+                            isCapturing = isCapturing,
+                            feedbackMessage = cameraFeedback,
+                            onSelectTarget = viewModel::selectTargetProfile,
+                            onSelectAspect = viewModel::setCameraAspect,
+                            onToggleCalibrationMode = {
+                                if (isCamCalibMode) viewModel.selectTab(AppTab.LIVE_CAMERA)
+                                else viewModel.openCameraForInternalCalibration()
+                            },
+                            onPhotoCaptured = viewModel::handleLockedCameraCapture,
+                            onOpenEditor = { viewModel.selectTab(AppTab.DARKROOM_EDITOR) }
+                        )
+
+                        AppTab.DARKROOM_EDITOR -> DarkroomEditorScreen(
+                            editorState = editorState,
+                            sourceProfiles = sourceProfiles,
+                            targetProfiles = targetProfiles,
+                            selectedSourceId = selectedSourceId,
+                            selectedTargetId = selectedTargetId,
+                            selectedBrand = selectedBrand,
+                            personalTaste = personalTaste,
+                            onImportPhoto = { uri -> viewModel.loadPhotoIntoEditor(uri, openEditorTab = false) },
+                            onSelectSource = viewModel::selectSourceProfile,
+                            onSelectBrand = viewModel::selectBrandFilter,
+                            onSelectTarget = viewModel::selectTargetProfile,
+                            onUpdateSliders = viewModel::updateSliders,
+                            onToggleBeforeAfter = viewModel::toggleBeforeAfter,
+                            onUpdateSplitFraction = viewModel::updateSplitFraction,
+                            onRunSceneAiMatch = viewModel::runSceneAwareAiAutoMatch,
+                            onRunGenerativeFilm = viewModel::runGenerativeOpticalFilmRender,
+                            onToggleGenerativeOutput = viewModel::toggleShowGenerative,
+                            onSaveCustomRecipe = viewModel::saveCurrentAsCustomRecipe,
+                            onExportMasterJpeg = viewModel::exportMasterPhotoToGallery,
+                            onDismissBanner = viewModel::clearEditorBanner
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

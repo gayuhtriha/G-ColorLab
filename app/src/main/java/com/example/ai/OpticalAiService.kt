@@ -1,0 +1,479 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.data.SourceSensorDnaEntity
+import com.example.data.TargetCameraDnaEntity
+import com.example.model.BandHslShift
+import com.example.model.CameraBrandSystem
+import com.example.model.EditSliders
+import com.example.model.ImageOpticalStats
+import com.example.model.LEGACY_BAND_COUNT
+import com.example.model.SPECTRAL_BAND_COUNT
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.ImagePart
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.max
+
+private const val TAG = "OpticalAiService"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val IMAGE_GEN_TIMEOUT_MS = 60_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+)
+
+data class DistilledSourceAiResult(
+    val wbTempBiasDelta: Float,
+    val wbTintBiasDelta: Float,
+    val hdrShadowBias: Float,
+    val oversharpenSeverity: Float,
+    val denoisingSeverity: Float,
+    val haloOvershootSeverity: Float,
+    val microVarianceDeficit: Float,
+    val skinBiasDeltaL: Float,
+    val skinBiasDeltaChroma: Float,
+    val bandExcessSaturation: FloatArray, // 12 floats (0°, 30°, ..., 330°)
+    val bandHueSkewDeg: FloatArray,       // 12 floats (0°, 30°, ..., 330°)
+    val summaryIndonesian: String
+)
+
+data class DistilledTargetAiResult(
+    val shadowToe: Float,
+    val midtoneGamma: Float,
+    val highlightShoulder: Float,
+    val midFreqPop: Float,
+    val lensVignette: Float,
+    val halation: Float,
+    val grain: Float,
+    val shadowHsl: BandHslShift,
+    val midtoneHsl: BandHslShift,
+    val highlightHsl: BandHslShift,
+    val opticalNotesIndonesian: String
+)
+
+data class SceneAutoAdaptAiResult(
+    val recommendedSliders: EditSliders,
+    val sceneReasoningIndonesian: String
+)
+
+class OpticalAiService {
+
+    private val sourceDnaSchema = Schema.obj(
+        properties = mapOf(
+            "wbTempBiasDelta" to Schema.double(description = "Smartphone warm/cool ISP bias [-0.20 to 0.20]"),
+            "wbTintBiasDelta" to Schema.double(description = "Smartphone green/magenta ISP bias [-0.20 to 0.20]"),
+            "hdrShadowBias" to Schema.double(description = "Artificial HDR shadow lifting [0.02 to 0.42]"),
+            "oversharpenSeverity" to Schema.double(description = "Digital 1-2px edge sharpening severity [0.05 to 0.92]"),
+            "denoisingSeverity" to Schema.double(description = "Plastic watercolor shadow denoising [0.05 to 0.90]"),
+            "haloOvershootSeverity" to Schema.double(description = "High-contrast 1-2px USM overshoot/undershoot ringing halo ratio [0.04 to 0.96]"),
+            "microVarianceDeficit" to Schema.double(description = "Loss of fine natural micro-grain in flat shadow/midtone areas [0.04 to 0.94]"),
+            "skinBiasDeltaL" to Schema.double(description = "Artificial ISP skin brightening/whitening bias [-0.09 to 0.09]"),
+            "skinBiasDeltaChroma" to Schema.double(description = "Artificial ISP skin oversaturation or pastel desaturation bias [-0.035 to 0.035]"),
+            "bandExcessSat" to Schema.array(
+                items = Schema.double(),
+                description = "12 spectral multipliers [0.80 to 1.38] at 30-degree Oklch centers (0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330)"
+            ),
+            "bandHueSkewDeg" to Schema.array(
+                items = Schema.double(),
+                description = "12 spectral hue skews in degrees [-15 to 15] at 30-degree Oklch centers (0..330)"
+            ),
+            "summaryIndonesian" to Schema.string(description = "Concise 1-2 sentence Indonesian optical diagnosis of this camera ISP pipeline without assuming brand stereotyping")
+        ),
+        optionalProperties = listOf(
+            "haloOvershootSeverity",
+            "microVarianceDeficit",
+            "skinBiasDeltaL",
+            "skinBiasDeltaChroma"
+        )
+    )
+
+    private val targetDnaSchema = Schema.obj(
+        properties = mapOf(
+            "shadowToe" to Schema.double(description = "Scene-normalized shadow curve contrast toe [0.05 to 0.42]"),
+            "midtoneGamma" to Schema.double(description = "Intrinsic midtone gamma independent of scene exposure [0.88 to 1.08]"),
+            "highlightShoulder" to Schema.double(description = "Soft-knee film highlight shoulder [0.35 to 0.85]"),
+            "midFreqPop" to Schema.double(description = "Mid-frequency 3D optical pop [0.45 to 0.92]"),
+            "lensVignette" to Schema.double(description = "Pre-curve cos4 falloff [0.15 to 0.55]"),
+            "halation" to Schema.double(description = "Red-layer emulsion halation [0.10 to 0.55]"),
+            "grain" to Schema.double(description = "Organic micro-texture grain [0.12 to 0.68]"),
+            "midHueShifts" to Schema.array(
+                items = Schema.double(),
+                description = "12 intrinsic midtone hue shifts [-20 to 20] at 30-deg Oklch centers (0, 30 Vermilion, 60 Skin, 90 Amber, 120..330)"
+            ),
+            "midSatScales" to Schema.array(
+                items = Schema.double(),
+                description = "12 intrinsic midtone chroma scales [0.70 to 1.30] at 30-deg Oklch centers (0..330)"
+            ),
+            "shdHueShifts" to Schema.array(
+                items = Schema.double(),
+                description = "12 intrinsic shadow hue shifts [-20 to 20] at 30-deg Oklch centers (0..330)"
+            ),
+            "opticalNotesIndonesian" to Schema.string(description = "Concise Indonesian scene-normalized optical & 12-band cross-talk analysis of these reference camera photos")
+        )
+    )
+
+    private val sceneAdaptSchema = Schema.obj(
+        properties = mapOf(
+            "intensity" to Schema.double(description = "Recommended profile intensity [0.75 to 1.25]"),
+            "opticalPop" to Schema.double(description = "Recommended 3D pop & de-digitalizer [0.45 to 0.95]"),
+            "skinToneLock" to Schema.double(description = "3D Oklab skin ellipsoid protection [0.65 to 0.98]"),
+            "grain" to Schema.double(description = "Micro-texture grain [0.12 to 0.65]"),
+            "halation" to Schema.double(description = "Highlight halation [0.10 to 0.60]"),
+            "warmthBias" to Schema.double(description = "Scene warmth compensation [-0.30 to 0.30]"),
+            "lensFalloff" to Schema.double(description = "Pre-curve optical falloff [0.18 to 0.58]"),
+            "sceneReasoningIndonesian" to Schema.string(description = "Short 1-sentence Indonesian explanation of scene lighting & optical adjustment")
+        )
+    )
+
+    private fun jsonModelConfig(schema: Schema, level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = schema
+        maxOutputTokens = 4096
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    // Lazy initialization per firebase-ai-logic-android requirements
+    private val primarySourceModel by lazy {
+        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(sourceDnaSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackSourceModel by lazy {
+        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(sourceDnaSchema, ThinkingLevel.MINIMAL))
+    }
+
+    private val primaryTargetModel by lazy {
+        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(targetDnaSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackTargetModel by lazy {
+        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(targetDnaSchema, ThinkingLevel.MINIMAL))
+    }
+
+    private val primarySceneModel by lazy {
+        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(sceneAdaptSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackSceneModel by lazy {
+        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(sceneAdaptSchema, ThinkingLevel.MINIMAL))
+    }
+
+    private val generativeFilmModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-nano-banana-2.1",
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+            }
+        )
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    private fun downscaleForAiPayload(src: Bitmap, maxDim: Int = 768): Bitmap {
+        val longest = max(src.width, src.height)
+        if (longest <= maxDim) return src
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        val w = (src.width * ratio).toInt().coerceAtLeast(64)
+        val h = (src.height * ratio).toInt().coerceAtLeast(64)
+        return Bitmap.createScaledBitmap(src, w, h, true)
+    }
+
+    /**
+     * Parses a 12-band spectral array from JSON, smoothly interpolating if a model returns 6 legacy bands.
+     */
+    private fun parseAiSpectralArray12(
+        arr: JSONArray?,
+        defaultVal: Float,
+        minVal: Float,
+        maxVal: Float
+    ): FloatArray {
+        if (arr == null || arr.length() == 0) {
+            return FloatArray(SPECTRAL_BAND_COUNT) { defaultVal }
+        }
+        if (arr.length() >= SPECTRAL_BAND_COUNT) {
+            return FloatArray(SPECTRAL_BAND_COUNT) { idx ->
+                val raw = arr.optDouble(idx, defaultVal.toDouble())
+                if (raw.isFinite()) raw.toFloat().coerceIn(minVal, maxVal) else defaultVal
+            }
+        }
+        if (arr.length() >= LEGACY_BAND_COUNT) {
+            val six = FloatArray(LEGACY_BAND_COUNT) { idx ->
+                val raw = arr.optDouble(idx, defaultVal.toDouble())
+                if (raw.isFinite()) raw.toFloat().coerceIn(minVal, maxVal) else defaultVal
+            }
+            return BandHslShift.upgradeArrayTo12Bands(six, defaultVal).map {
+                it.coerceIn(minVal, maxVal)
+            }.toFloatArray()
+        }
+        return FloatArray(SPECTRAL_BAND_COUNT) { idx ->
+            val raw = arr.optDouble(idx, defaultVal.toDouble())
+            if (raw.isFinite()) raw.toFloat().coerceIn(minVal, maxVal) else defaultVal
+        }
+    }
+
+    suspend fun distillSourceSensorDna(
+        sampleBitmaps: List<Bitmap>,
+        cameraLabel: String,
+        localStatsSummary: String
+    ): DistilledSourceAiResult {
+        val safeSamples = sampleBitmaps.take(4).map { downscaleForAiPayload(it, 640) }
+        val prompt = content {
+            safeSamples.forEach { image(it) }
+            text(
+                """
+                Anda adalah Principal Optical Color Scientist. Analisis fisika citra murni dari sampel foto ini ('$cameraLabel') tanpa asumsi stereotip merek.
+                Data pengukuran fisik Oklab & MTF lokal: $localStatsSummary.
+                Ukur karakter pemrosesan ISP secara objektif:
+                1. Rasio ringing halo 1-2px di tepi kontras tinggi (haloOvershootSeverity) vs tekstur asli.
+                2. Defisit mikro-varians / penghalusan cat air di area bayangan & midtone rata (microVarianceDeficit).
+                3. Bias pencerahan/pemutihan kulit buatan (skinBiasDeltaL) dan pergeseran saturasi kulit (skinBiasDeltaChroma) pada koridor Oklab ~52°.
+                4. Bias saturasi & hue 12-pita spektral (setiap 30° dari 0° hingga 330°; pisahkan merah vermilion 30° dari kulit manusia 60° dan kuning amber 90°).
+                """.trimIndent()
+            )
+        }
+
+        val jsonStr = runWithFallback(primarySourceModel, fallbackSourceModel) { model ->
+            val buf = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buf.append(chunk.text.orEmpty())
+            }
+            buf.toString()
+        }
+        if (jsonStr.isBlank()) throw IllegalStateException("Respons analisis AI kosong.")
+
+        val obj = JSONObject(jsonStr)
+        val oversharpen = obj.optDouble("oversharpenSeverity", 0.52).toFloat().coerceIn(0.05f, 0.92f)
+        val denoise = obj.optDouble("denoisingSeverity", 0.42).toFloat().coerceIn(0.05f, 0.90f)
+
+        return DistilledSourceAiResult(
+            wbTempBiasDelta = obj.optDouble("wbTempBiasDelta", 0.0).toFloat().coerceIn(-0.20f, 0.20f),
+            wbTintBiasDelta = obj.optDouble("wbTintBiasDelta", 0.0).toFloat().coerceIn(-0.20f, 0.20f),
+            hdrShadowBias = obj.optDouble("hdrShadowBias", 0.16).toFloat().coerceIn(0.02f, 0.42f),
+            oversharpenSeverity = oversharpen,
+            denoisingSeverity = denoise,
+            haloOvershootSeverity = obj.optDouble("haloOvershootSeverity", oversharpen.toDouble())
+                .toFloat().coerceIn(0.04f, 0.96f),
+            microVarianceDeficit = obj.optDouble("microVarianceDeficit", (denoise * 0.85f).toDouble())
+                .toFloat().coerceIn(0.04f, 0.94f),
+            skinBiasDeltaL = obj.optDouble("skinBiasDeltaL", 0.0).toFloat().coerceIn(-0.09f, 0.09f),
+            skinBiasDeltaChroma = obj.optDouble("skinBiasDeltaChroma", 0.0).toFloat().coerceIn(-0.035f, 0.035f),
+            bandExcessSaturation = parseAiSpectralArray12(
+                arr = obj.optJSONArray("bandExcessSat"),
+                defaultVal = 1.04f,
+                minVal = 0.80f,
+                maxVal = 1.38f
+            ),
+            bandHueSkewDeg = parseAiSpectralArray12(
+                arr = obj.optJSONArray("bandHueSkewDeg"),
+                defaultVal = 0f,
+                minVal = -15f,
+                maxVal = 15f
+            ),
+            summaryIndonesian = obj.optString(
+                "summaryIndonesian",
+                "Karakter fisik ISP berhasil dikalibrasi secara mandiri ke matriks 12-pita lokal."
+            )
+        )
+    }
+
+    suspend fun distillTargetCameraReference(
+        referenceBitmaps: List<Bitmap>,
+        brandSystem: CameraBrandSystem,
+        localStats: List<ImageOpticalStats>
+    ): DistilledTargetAiResult {
+        val safeRefs = referenceBitmaps.take(4).map { downscaleForAiPayload(it, 640) }
+        val avgL = localStats.map { it.oklabMeanL }.average()
+        val avgStdL = localStats.map { it.oklabStdL }.average()
+        val avgA = localStats.map { it.oklabMeanA }.average()
+        val avgB = localStats.map { it.oklabMeanB }.average()
+        val prompt = content {
+            safeRefs.forEach { image(it) }
+            text(
+                """
+                Anda adalah Master Film & Camera Optical Scientist. Foto ini adalah sampel referensi asli kamera ${brandSystem.displayName}
+                (Oklab MeanL=${"%.2f".format(avgL)}, StdL=${"%.2f".format(avgStdL)}, MeanA=${"%.3f".format(avgA)}, MeanB=${"%.3f".format(avgB)}).
+                PENTING (Scene-Normalized De-Biasing): Pisahkan warna pencahayaan adegan sesaat (misal lampu tungsten malam, golden hour, atau bayangan biru) dari karakter optik intrinsik sensor/emulsi kamera ini agar profil yang diekstrak tetap netral dan akurat saat diterapkan pada foto siang hari!
+                Ekstrak kurva tonal intrinsik (shadowToe, midtoneGamma, soft-knee highlightShoulder), cross-talk 12-pita spektral setiap 30° (0°, 30° Vermilion, 60° Skin Corridor, 90° Amber, 120°..330°) antara zona bayangan & midtone, 3D Pop, halation, dan tekstur butirannya.
+                """.trimIndent()
+            )
+        }
+
+        val jsonStr = runWithFallback(primaryTargetModel, fallbackTargetModel) { model ->
+            val buf = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buf.append(chunk.text.orEmpty())
+            }
+            buf.toString()
+        }
+        if (jsonStr.isBlank()) throw IllegalStateException("Respons ekstraksi kamera referensi kosong.")
+
+        val obj = JSONObject(jsonStr)
+        val midHue12 = parseAiSpectralArray12(obj.optJSONArray("midHueShifts"), 0f, -20f, 20f)
+        val midSat12 = parseAiSpectralArray12(obj.optJSONArray("midSatScales"), 0.96f, 0.70f, 1.30f)
+        val shdHue12 = parseAiSpectralArray12(obj.optJSONArray("shdHueShifts"), 0f, -20f, 20f)
+
+        val midShift = BandHslShift(
+            hueDeg = midHue12,
+            satScale = midSat12
+        ).normalized12()
+        val shdShift = BandHslShift(
+            hueDeg = shdHue12,
+            satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (midSat12[i] * 0.95f).coerceIn(0.68f, 1.28f) }
+        ).normalized12()
+        val hiShift = BandHslShift(
+            hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> midHue12[i] * 0.5f },
+            satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (midSat12[i] * 0.92f).coerceIn(0.75f, 1.15f) }
+        ).normalized12()
+
+        return DistilledTargetAiResult(
+            shadowToe = obj.optDouble("shadowToe", 0.22).toFloat().coerceIn(0.05f, 0.42f),
+            midtoneGamma = obj.optDouble("midtoneGamma", 0.97).toFloat().coerceIn(0.88f, 1.08f),
+            highlightShoulder = obj.optDouble("highlightShoulder", 0.62).toFloat().coerceIn(0.35f, 0.85f),
+            midFreqPop = obj.optDouble("midFreqPop", 0.75).toFloat().coerceIn(0.45f, 0.92f),
+            lensVignette = obj.optDouble("lensVignette", 0.34).toFloat().coerceIn(0.15f, 0.55f),
+            halation = obj.optDouble("halation", 0.28).toFloat().coerceIn(0.10f, 0.55f),
+            grain = obj.optDouble("grain", 0.34).toFloat().coerceIn(0.12f, 0.68f),
+            shadowHsl = shdShift,
+            midtoneHsl = midShift,
+            highlightHsl = hiShift,
+            opticalNotesIndonesian = obj.optString(
+                "opticalNotesIndonesian",
+                "Karakter optik 12-pita kamera referensi berhasil disuling dengan normalisasi iluminasi."
+            )
+        )
+    }
+
+    suspend fun analyzeSceneAutoAdapt(
+        photo: Bitmap,
+        source: SourceSensorDnaEntity,
+        target: TargetCameraDnaEntity,
+        currentSliders: EditSliders
+    ): SceneAutoAdaptAiResult {
+        val scaled = downscaleForAiPayload(photo, 768)
+        val prompt = content {
+            image(scaled)
+            text(
+                """
+                Sesuaikan parameter pengeditan optik foto ini agar benar-benar identik dengan kamera '${target.name}' (${target.subtitle}),
+                mengingat foto diambil dari '${source.profileName}' (oversharpen=${source.digitalOversharpenIndex}, haloOvershoot=${source.haloOvershootIndex}, microVarDeficit=${source.microVarianceDeficit}, HDR shadow=${source.hdrShadowLiftBias}).
+                Perhatikan pencahayaan spesifik di foto ini, perlindungan elipsoid kulit Oklab 3D, sorotan lampu untuk halation, dan kedalaman bayangan.
+                """.trimIndent()
+            )
+        }
+
+        val jsonStr = runWithFallback(primarySceneModel, fallbackSceneModel) { model ->
+            val buf = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buf.append(chunk.text.orEmpty())
+            }
+            buf.toString()
+        }
+        if (jsonStr.isBlank()) throw IllegalStateException("Respons Scene-Aware AI kosong.")
+
+        val obj = JSONObject(jsonStr)
+        return SceneAutoAdaptAiResult(
+            recommendedSliders = currentSliders.copy(
+                intensity = obj.optDouble("intensity", 1.0).toFloat().coerceIn(0.75f, 1.25f),
+                opticalPopDeDigitalize = obj.optDouble("opticalPop", target.midFreqPopBoost.toDouble()).toFloat().coerceIn(0.45f, 0.95f),
+                skinToneLock = obj.optDouble("skinToneLock", target.skinProtectionDefault.toDouble()).toFloat().coerceIn(0.65f, 0.98f),
+                microTextureGrain = obj.optDouble("grain", target.defaultGrain.toDouble()).toFloat().coerceIn(0.12f, 0.65f),
+                emulsionHalation = obj.optDouble("halation", target.redHalationStrength.toDouble()).toFloat().coerceIn(0.10f, 0.60f),
+                warmthBias = obj.optDouble("warmthBias", 0.0).toFloat().coerceIn(-0.30f, 0.30f),
+                lensFalloff = obj.optDouble("lensFalloff", target.preCurveCos4Vignette.toDouble()).toFloat().coerceIn(0.18f, 0.58f)
+            ),
+            sceneReasoningIndonesian = obj.optString("sceneReasoningIndonesian", "Parameter optik disesuaikan dengan cahaya adegan.")
+        )
+    }
+
+    /**
+     * Runtime Generative Optical Film Re-Synthesis using gemini-nano-banana-2.1 (60s timeout).
+     * Strictly surfaces real errors (e.g. Blaze billing/quota requirements) without fake fallbacks.
+     */
+    suspend fun renderGenerativeOpticalFilm(
+        inputPhoto: Bitmap,
+        target: TargetCameraDnaEntity,
+        extraHint: String
+    ): Bitmap {
+        val scaledInput = downscaleForAiPayload(inputPhoto, 1024)
+        val instruction = buildString {
+            append("Re-render this photograph with the exact authentic optical lens physics, ")
+            append("perceptual color science, highlight roll-off, micro-contrast, and sensor/film grain texture of ")
+            append("${target.name} (${target.subtitle}: ${target.description}). ")
+            append("Preserve the exact subjects, faces, geometry, and composition completely intact without adding or removing objects. ")
+            append("Eliminate harsh smartphone digital sharpening halos and flat HDR, replacing them with genuine optical depth and natural skin tones.")
+            if (extraHint.isNotBlank()) {
+                append(" Additional optical nuance: $extraHint")
+            }
+        }
+
+        return withTimeout(IMAGE_GEN_TIMEOUT_MS) {
+            val response = generativeFilmModel.generateContent(
+                content {
+                    image(scaledInput)
+                    text(instruction)
+                }
+            )
+            val imagePart = response.candidates.firstOrNull()
+                ?.content?.parts?.filterIsInstance<ImagePart>()
+                ?.firstOrNull()
+            imagePart?.image ?: throw IllegalStateException("Model tidak mengembalikan citra hasil sintesis.")
+        }
+    }
+}

@@ -1,0 +1,529 @@
+package com.example.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.annotation.RequiresApi
+import com.example.engine.UltraHdrGainmapHelper
+import com.example.model.ExifInspectionResult
+import com.example.model.LightingBucket
+import com.example.model.SubLensCategory
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+object ExifAndVaultManager {
+
+    /**
+     * Universal Cross-Vendor Sub-Lens Router (Zero OEM/Model Hardcoding):
+     * Distinguishes ULTRA_WIDE, MAIN_WIDE, INSENSOR_CROP_2X, and OPTICAL_TELEPHOTO
+     * purely from physical focal length (mm), 35mm-equivalent focal length, f-number aperture,
+     * pixel dimensions, and optional main-sensor baseline comparison.
+     */
+    fun classifySubLens(
+        focal35mm: Int,
+        rawFocalMm: Float,
+        fNumber: Float,
+        imageWidthPx: Int = 0,
+        imageHeightPx: Int = 0,
+        mainBaselineFocalMm: Float? = null,
+        mainBaselineFNumber: Float? = null
+    ): SubLensCategory {
+        // 1. Ultra-Wide: 35mm equiv <= 20mm or very short physical focal length (< 2.85mm)
+        if (focal35mm in 1..20 || (focal35mm <= 0 && rawFocalMm in 0.5f..2.85f)) {
+            return SubLensCategory.ULTRA_WIDE
+        }
+
+        // 2. Main Wide (1x): 35mm equiv 21-41mm (or standard physical focal length when 35mm tag missing)
+        if (focal35mm in 21..41 || (focal35mm <= 0 && (rawFocalMm <= 0f || rawFocalMm in 2.86f..8.4f))) {
+            return SubLensCategory.MAIN_WIDE
+        }
+
+        // 3. Long telephoto (> 65mm equiv) is always a dedicated optical/periscope telephoto module
+        if (focal35mm > 65) {
+            return SubLensCategory.OPTICAL_TELEPHOTO
+        }
+
+        // 4. 2x Zone (42mm..65mm equiv): Mathematically distinguish In-Sensor Crop from Optical Telephoto
+        if (focal35mm in 42..65) {
+            // Check A: Matches known 1x Main physical focal length & f-number -> In-Sensor Crop!
+            if (mainBaselineFocalMm != null && mainBaselineFocalMm > 0f && rawFocalMm > 0f) {
+                val samePhysicalFocal = abs(rawFocalMm - mainBaselineFocalMm) <= 0.35f
+                val sameAperture = mainBaselineFNumber == null || mainBaselineFNumber <= 0f ||
+                    abs(fNumber - mainBaselineFNumber) <= 0.15f
+                if (samePhysicalFocal && sameAperture) {
+                    return SubLensCategory.INSENSOR_CROP_2X
+                }
+            }
+
+            // Check B: Intrinsic optical ratio & fast main-sensor aperture geometry.
+            // Main 1x sensors have rawFocal in [4.0..8.5mm] and fast fNumber <= 2.0 (normal 1x ratio ~3.4..5.5).
+            // When cropped >= 1.75x in-sensor to 44-62mm equiv, focal35 / rawFocal jumps >= 6.8 while fNumber stays <= 2.0!
+            if (rawFocalMm in 4.0f..8.5f && fNumber in 1.15f..2.0f) {
+                val equivRatio = focal35mm.toFloat() / rawFocalMm
+                if (equivRatio >= 6.8f) {
+                    return SubLensCategory.INSENSOR_CROP_2X
+                }
+            }
+
+            // Check C: Cropped resolution window (< 9.8MP) paired with fast main-sensor aperture (<= f/2.0)
+            val totalPixels = imageWidthPx.toLong() * imageHeightPx.toLong()
+            if (totalPixels in 1_000_000L..9_800_000L && fNumber in 1.15f..2.0f && rawFocalMm < 8.6f) {
+                return SubLensCategory.INSENSOR_CROP_2X
+            }
+
+            // Check D: Missing physical focal length tag, fast main aperture, classic 45-56mm 2x crop tag
+            if (rawFocalMm <= 0f && fNumber in 1.15f..2.0f && focal35mm in 45..56) {
+                return SubLensCategory.INSENSOR_CROP_2X
+            }
+        }
+
+        return SubLensCategory.OPTICAL_TELEPHOTO
+    }
+
+    fun inspectUri(context: Context, uri: Uri, forceInternalPipeline: Boolean = false): ExifInspectionResult {
+        var make = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+        var model = Build.MODEL
+        var software = ""
+        var userComment = ""
+        var dateTimeOrig = ""
+        var rawExpStr = ""
+        var focal35 = 26
+        var rawFocalMm = 0f
+        var fNum = 1.8f
+        var iso = 100
+        var expTime = "1/125s"
+        var imgW = 0
+        var imgH = 0
+
+        try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                exif.getAttribute(ExifInterface.TAG_MAKE)?.takeIf { it.isNotBlank() }?.let { make = it.trim() }
+                exif.getAttribute(ExifInterface.TAG_MODEL)?.takeIf { it.isNotBlank() }?.let { model = it.trim() }
+                exif.getAttribute(ExifInterface.TAG_SOFTWARE)?.let { software = it.trim() }
+                exif.getAttribute(ExifInterface.TAG_USER_COMMENT)?.let { userComment = it.trim() }
+                exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.let { dateTimeOrig = it.trim() }
+
+                val rawFocalDouble = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0)
+                if (rawFocalDouble > 0.0) {
+                    rawFocalMm = rawFocalDouble.toFloat()
+                }
+
+                val f35Attr = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
+                if (f35Attr > 0) {
+                    focal35 = f35Attr
+                } else if (rawFocalMm > 0f) {
+                    focal35 = when {
+                        rawFocalMm < 2.85f -> 15
+                        rawFocalMm < 8.4f -> 25
+                        else -> 65
+                    }
+                }
+
+                exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toFloatOrNull()?.let { fNum = it }
+                val isoAttr = exif.getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0)
+                if (isoAttr > 0) iso = isoAttr
+
+                exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.let { rawExp ->
+                    rawExpStr = rawExp.trim()
+                    rawExp.toDoubleOrNull()?.let { sec ->
+                        expTime = if (sec >= 1.0) {
+                            "${sec}s"
+                        } else if (sec > 0.0) {
+                            "1/${(1.0 / sec).roundToInt()}s"
+                        } else {
+                            "1/125s"
+                        }
+                    }
+                }
+
+                imgW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                imgH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+            }
+
+            if (imgW <= 0 || imgH <= 0) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { s ->
+                    BitmapFactory.decodeStream(s, null, bounds)
+                }
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    imgW = bounds.outWidth
+                    imgH = bounds.outHeight
+                }
+            }
+        } catch (_: Exception) {
+            // Keep clean fallbacks
+        }
+
+        val isInternal = forceInternalPipeline ||
+            software.contains("G-ColorLab", ignoreCase = true) ||
+            userComment.contains(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, ignoreCase = true)
+
+        // Generic software-tag signature grouping (identifies camera app pipeline without OEM bias)
+        val swClean = software.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(18)
+        val baseHwKey = "${make.lowercase()}_${model.lowercase()}".replace(Regex("[^a-z0-9_]+"), "_")
+        val (sigKey, sourceLabel) = when {
+            isInternal -> CuratedCameraProfiles.INTERNAL_PIPELINE_KEY to "Kamera Internal G-ColorLab"
+            swClean.isNotBlank() -> "${baseHwKey}_sw_${swClean}" to "Kamera ($software • $model)"
+            else -> "${baseHwKey}_stock" to "Kamera Bawaan $make $model"
+        }
+
+        val subLens = classifySubLens(
+            focal35mm = focal35,
+            rawFocalMm = rawFocalMm,
+            fNumber = fNum,
+            imageWidthPx = imgW,
+            imageHeightPx = imgH
+        )
+
+        val lighting = when {
+            iso >= 700 -> LightingBucket.LOW_LIGHT
+            iso in 260..699 -> LightingBucket.WARM_INDOOR
+            iso in 130..259 -> LightingBucket.OVERCAST_SHADE
+            else -> LightingBucket.DAYLIGHT
+        }
+
+        return ExifInspectionResult(
+            make = make,
+            model = model,
+            software = software,
+            exifSignatureKey = sigKey,
+            displaySourceLabel = sourceLabel,
+            focalLength35mm = focal35,
+            subLens = subLens,
+            fNumber = fNum,
+            iso = iso,
+            shutterSpeed = expTime,
+            detectedLighting = lighting,
+            isInternalLockedPipeline = isInternal,
+            rawFocalLengthMm = rawFocalMm,
+            rawExposureTimeSec = rawExpStr,
+            dateTimeOriginal = dateTimeOrig,
+            imageWidthPx = imgW,
+            imageHeightPx = imgH
+        )
+    }
+
+    fun loadOrientedBitmap(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int,
+        preferWideGamutP3: Boolean = false
+    ): Bitmap? {
+        return try {
+            var orientation = ExifInterface.ORIENTATION_NORMAL
+            context.contentResolver.openInputStream(uri)?.use { s ->
+                orientation = ExifInterface(s).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { s ->
+                BitmapFactory.decodeStream(s, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            val longest = max(bounds.outWidth, bounds.outHeight)
+            while (longest / sampleSize > maxDimension * 1.45f) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                if (preferWideGamutP3 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Api26DecodeColorSpaceHelper.applyPreferredP3(this)
+                }
+            }
+            val raw = context.contentResolver.openInputStream(uri)?.use { s ->
+                BitmapFactory.decodeStream(s, null, decodeOpts)
+            } ?: return null
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            }
+
+            val curLongest = max(raw.width, raw.height)
+            if (curLongest > maxDimension) {
+                val scale = maxDimension.toFloat() / curLongest.toFloat()
+                matrix.postScale(scale, scale)
+            }
+
+            if (matrix.isIdentity) {
+                raw
+            } else {
+                val transformed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                UltraHdrGainmapHelper.preserveGainmapOnTransform(raw, transformed, matrix)
+                if (transformed !== raw) raw.recycle()
+                transformed
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Saves 100% quality Master JPEG to MediaStore Pictures/G-ColorLab, preserving essential
+     * photographic EXIF metadata and Display P3 ICC color profile (when supported on API 26+)
+     * with zero broad storage permissions.
+     */
+    fun saveMasterJpegToGallery(
+        context: Context,
+        bitmap: Bitmap,
+        targetProfileName: String,
+        exifInfo: ExifInspectionResult?,
+        isInternalCapture: Boolean,
+        preferWideGamutP3: Boolean = false
+    ): Uri? {
+        return try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val cleanProfile = targetProfileName.replace(Regex("[^A-Za-z0-9]+"), "_")
+            val fileName = "GColorLab_${cleanProfile}_$stamp.jpg"
+
+            val cacheBase = context.cacheDir.canonicalFile
+            val tempFile = File(cacheBase, fileName).canonicalFile
+            if (!tempFile.path.startsWith(cacheBase.path + File.separator)) {
+                return null
+            }
+
+            val bitmapToWrite = if (preferWideGamutP3 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Api29SetColorSpaceHelper.ensureDisplayP3Tag(bitmap)
+            } else {
+                bitmap
+            }
+
+            FileOutputStream(tempFile).use { fos ->
+                bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, 100, fos)
+            }
+
+            // Preserve photographic EXIF tags safely on tempFile before streaming into MediaStore
+            try {
+                val exif = ExifInterface(tempFile.absolutePath)
+                exif.setAttribute(ExifInterface.TAG_MAKE, exifInfo?.make ?: Build.MANUFACTURER)
+                exif.setAttribute(ExifInterface.TAG_MODEL, exifInfo?.model ?: Build.MODEL)
+                exif.setAttribute(
+                    ExifInterface.TAG_SOFTWARE,
+                    if (isInternalCapture) "G-ColorLab Locked-ISP • $targetProfileName"
+                    else "G-ColorLab Optical Engine • $targetProfileName"
+                )
+                exif.setAttribute(
+                    ExifInterface.TAG_USER_COMMENT,
+                    if (isInternalCapture) CuratedCameraProfiles.INTERNAL_PIPELINE_KEY else "GCOLORLAB_MASTER"
+                )
+
+                val fallbackDate = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+                val origDate = exifInfo?.dateTimeOriginal?.takeIf { it.isNotBlank() } ?: fallbackDate
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, origDate)
+                exif.setAttribute(ExifInterface.TAG_DATETIME, fallbackDate)
+
+                exifInfo?.let { info ->
+                    if (info.fNumber > 0f) {
+                        exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", info.fNumber))
+                    }
+                    if (info.rawExposureTimeSec.isNotBlank()) {
+                        exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, info.rawExposureTimeSec)
+                    }
+                    if (info.iso > 0) {
+                        exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, info.iso.toString())
+                    }
+                    if (info.rawFocalLengthMm > 0f) {
+                        val num = (info.rawFocalLengthMm * 100f).roundToInt()
+                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")
+                    }
+                    if (info.focalLength35mm > 0) {
+                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, info.focalLength35mm.toString())
+                    }
+                }
+                exif.setAttribute(ExifInterface.TAG_COLOR_SPACE, if (preferWideGamutP3) "65535" else "1")
+                exif.saveAttributes()
+            } catch (_: Exception) {
+                // Non-fatal if device EXIF writer skips optional tag
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/G-ColorLab")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+
+            val resolver = context.contentResolver
+            val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: run {
+                tempFile.delete()
+                return null
+            }
+            resolver.openOutputStream(outUri)?.use { out ->
+                tempFile.inputStream().use { input -> input.copyTo(out) }
+            }
+            tempFile.delete()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val doneValues = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(outUri, doneValues, null, null)
+            }
+            outUri
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // --- Portable .gclab Lifelong Vault Backup / Restore (Backward compatible with gcolorlab_vault_v1) ---
+    fun serializeVaultJson(
+        sources: List<SourceSensorDnaEntity>,
+        targets: List<TargetCameraDnaEntity>,
+        taste: PersonalTasteEntity?
+    ): String {
+        val root = JSONObject()
+        root.put("format", "gcolorlab_vault_v1")
+        root.put("schemaRevision", 2)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val srcArr = JSONArray()
+        sources.forEach { s ->
+            srcArr.put(
+                JSONObject().apply {
+                    put("profileName", s.profileName)
+                    put("pipelineType", s.pipelineType)
+                    put("exifSignatureKey", s.exifSignatureKey)
+                    put("sampleCount", s.sampleCount)
+                    put("maturityScore", s.maturityScore)
+                    put("wbTempBias", s.wbTempBias.toDouble())
+                    put("wbTintBias", s.wbTintBias.toDouble())
+                    put("hdrShadowLiftBias", s.hdrShadowLiftBias.toDouble())
+                    put("hdrHighlightCompBias", s.hdrHighlightCompBias.toDouble())
+                    put("digitalOversharpenIndex", s.digitalOversharpenIndex.toDouble())
+                    put("denoisingPlasticityIndex", s.denoisingPlasticityIndex.toDouble())
+                    put("haloOvershootIndex", s.haloOvershootIndex.toDouble())
+                    put("microVarianceDeficit", s.microVarianceDeficit.toDouble())
+                    put("skinBiasDeltaL", s.skinBiasDeltaL.toDouble())
+                    put("skinBiasDeltaChroma", s.skinBiasDeltaChroma.toDouble())
+                    put("chromaBiasCsv", s.chromaBiasCsv)
+                    put("hueBiasCsv", s.hueBiasCsv)
+                    put("lensOffsetsJson", s.lensOffsetsJson)
+                    put("lightingBucketsJson", s.lightingBucketsJson)
+                    put("skinHueCenterDeg", s.skinHueCenterDeg.toDouble())
+                    put("skinChromaScale", s.skinChromaScale.toDouble())
+                    put("aiDistilledSummary", s.aiDistilledSummary)
+                    put("isActiveDefault", s.isActiveDefault)
+                }
+            )
+        }
+        root.put("sources", srcArr)
+
+        val tgtArr = JSONArray()
+        targets.filter { !it.isBuiltIn || it.referenceSampleCount > 165 || it.isCustomRecipe }.forEach { t ->
+            tgtArr.put(
+                JSONObject().apply {
+                    put("id", t.id)
+                    put("name", t.name)
+                    put("brandSystem", t.brandSystem)
+                    put("subtitle", t.subtitle)
+                    put("description", t.description)
+                    put("oklabMeanL", t.oklabMeanL.toDouble())
+                    put("oklabStdL", t.oklabStdL.toDouble())
+                    put("oklabMeanA", t.oklabMeanA.toDouble())
+                    put("oklabStdA", t.oklabStdA.toDouble())
+                    put("oklabMeanB", t.oklabMeanB.toDouble())
+                    put("oklabStdB", t.oklabStdB.toDouble())
+                    put("shadowToe", t.shadowToe.toDouble())
+                    put("midtoneGamma", t.midtoneGamma.toDouble())
+                    put("highlightShoulder", t.highlightShoulder.toDouble())
+                    put("blackFloorLift", t.blackFloorLift.toDouble())
+                    put("splitShadowTintA", t.splitShadowTintA.toDouble())
+                    put("splitShadowTintB", t.splitShadowTintB.toDouble())
+                    put("splitHighlightTintA", t.splitHighlightTintA.toDouble())
+                    put("splitHighlightTintB", t.splitHighlightTintB.toDouble())
+                    put("shadowHslJson", t.shadowHslJson)
+                    put("midtoneHslJson", t.midtoneHslJson)
+                    put("highlightHslJson", t.highlightHslJson)
+                    put("midFreqPopBoost", t.midFreqPopBoost.toDouble())
+                    put("hfEdgeSoftening", t.hfEdgeSoftening.toDouble())
+                    put("preCurveCos4Vignette", t.preCurveCos4Vignette.toDouble())
+                    put("redHalationStrength", t.redHalationStrength.toDouble())
+                    put("microTextureType", t.microTextureType)
+                    put("defaultGrain", t.defaultGrain.toDouble())
+                    put("skinProtectionDefault", t.skinProtectionDefault.toDouble())
+                    put("isMonochrome", t.isMonochrome)
+                    put("referenceSampleCount", t.referenceSampleCount)
+                    put("isBuiltIn", t.isBuiltIn)
+                    put("isCustomRecipe", t.isCustomRecipe)
+                    put("savedSliderIntensity", t.savedSliderIntensity.toDouble())
+                    put("savedSliderWarmth", t.savedSliderWarmth.toDouble())
+                    put("aiOpticalNotes", t.aiOpticalNotes)
+                    put("sortOrder", t.sortOrder)
+                    put("regularizationLambda", t.regularizationLambda.toDouble())
+                }
+            )
+        }
+        root.put("targets", tgtArr)
+
+        taste?.let { p ->
+            root.put(
+                "taste",
+                JSONObject().apply {
+                    put("editCount", p.editCount)
+                    put("preferredIntensityDelta", p.preferredIntensityDelta.toDouble())
+                    put("preferredPopDelta", p.preferredPopDelta.toDouble())
+                    put("preferredWarmthDelta", p.preferredWarmthDelta.toDouble())
+                    put("preferredGrainDelta", p.preferredGrainDelta.toDouble())
+                    put("preferredHalationDelta", p.preferredHalationDelta.toDouble())
+                    put("preferredFalloffDelta", p.preferredFalloffDelta.toDouble())
+                    put("preferredSkinLock", p.preferredSkinLock.toDouble())
+                }
+            )
+        }
+        return root.toString(2)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private object Api26DecodeColorSpaceHelper {
+        fun applyPreferredP3(opts: BitmapFactory.Options) {
+            try {
+                opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+            } catch (_: Throwable) {
+                // Fallback to default sRGB
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private object Api29SetColorSpaceHelper {
+        fun ensureDisplayP3Tag(bitmap: Bitmap): Bitmap {
+            return try {
+                val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+                if (bitmap.colorSpace != p3) {
+                    bitmap.setColorSpace(p3)
+                }
+                bitmap
+            } catch (_: Throwable) {
+                bitmap
+            }
+        }
+    }
+}

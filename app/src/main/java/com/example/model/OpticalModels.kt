@@ -1,0 +1,216 @@
+package com.example.model
+
+import kotlin.math.PI
+import kotlin.math.cos
+
+const val SPECTRAL_BAND_COUNT = 12
+const val LEGACY_BAND_COUNT = 6
+
+enum class CameraBrandSystem(val displayName: String, val badgeCode: String) {
+    LEICA("Leica", "LEICA"),
+    RICOH_GR("Ricoh GR", "RICOH"),
+    FUJIFILM("Fujifilm", "FUJI"),
+    HASSELBLAD("Hasselblad", "HNCS"),
+    CUSTOM_USER("Resep Kustom", "USER")
+}
+
+enum class PipelineSourceType(val label: String) {
+    INTERNAL_LOCKED_CAMERA("Kamera Internal Locked-ISP"),
+    EXTERNAL_GALLERY_APP("Aplikasi Kamera Eksternal")
+}
+
+enum class SubLensCategory(
+    val label: String,
+    val shortTag: String,
+    val radialVignetteCropScale: Float
+) {
+    ULTRA_WIDE("Ultra-Wide (0.6x)", "UW 13-18mm", 1.0f),
+    MAIN_WIDE("Main Lens (1x)", "MAIN 23-28mm", 1.0f),
+    INSENSOR_CROP_2X("In-Sensor Crop (2x)", "CROP 45-55mm", 0.5f),
+    OPTICAL_TELEPHOTO("Optical Tele (2x-5x)", "TELE 50mm+", 1.0f);
+
+    companion object {
+        fun fromKeyOrFallback(raw: String?): SubLensCategory {
+            if (raw.isNullOrBlank()) return MAIN_WIDE
+            if (raw == "TELEPHOTO") return OPTICAL_TELEPHOTO
+            return entries.firstOrNull { it.name == raw } ?: MAIN_WIDE
+        }
+    }
+}
+
+enum class LightingBucket(val label: String, val shortCode: String) {
+    DAYLIGHT("Siang Terang", "DAY"),
+    WARM_INDOOR("Hangat / Indoor", "WARM"),
+    OVERCAST_SHADE("Mendung / Teduh", "SHADE"),
+    LOW_LIGHT("Malam / Low-Light", "NIGHT")
+}
+
+enum class SensorTextureType(val label: String) {
+    LEICA_FINE_CMOS("Leica Fine Luminance CMOS"),
+    FUJI_XTRANS_6X6("Fujifilm 6x6 Aperiodic X-Trans"),
+    RICOH_SLIDE_GRIT("Ricoh Positive Slide Emulsion"),
+    HASSELBLAD_PURE_16BIT("Hasselblad Ultra-Clean 16-Bit")
+}
+
+enum class CameraAspectMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
+    CLASSIC_3_2("3:2 Rangefinder", 3f, 2f),
+    NATIVE_4_3("4:3 Medium", 4f, 3f),
+    XPAN_65_24("65:24 XPan", 65f, 24f)
+}
+
+/**
+ * 12-band cosine spectral chromaticity shifts (30° centers: 0°, 30°, 60°, ..., 330°)
+ * applied separately to Shadow, Midtone, and Highlight luminance zones for 3D Color Cross-Talk.
+ * Automatically upgrades legacy 6-band arrays via smooth circular cosine interpolation so
+ * built-in profiles and legacy .gclab vaults remain 100% compatible while separating
+ * Leica vermilion (~28°) and yellow-amber (~75°) cleanly from human skin (~48°-58°).
+ */
+data class BandHslShift(
+    val hueDeg: FloatArray = FloatArray(SPECTRAL_BAND_COUNT),
+    val satScale: FloatArray = FloatArray(SPECTRAL_BAND_COUNT) { 1f },
+    val lumOffset: FloatArray = FloatArray(SPECTRAL_BAND_COUNT)
+) {
+    fun normalized12(): BandHslShift {
+        if (hueDeg.size == SPECTRAL_BAND_COUNT &&
+            satScale.size == SPECTRAL_BAND_COUNT &&
+            lumOffset.size == SPECTRAL_BAND_COUNT
+        ) {
+            return this
+        }
+        return BandHslShift(
+            hueDeg = upgradeArrayTo12Bands(hueDeg, defaultVal = 0f),
+            satScale = upgradeArrayTo12Bands(satScale, defaultVal = 1f),
+            lumOffset = upgradeArrayTo12Bands(lumOffset, defaultVal = 0f)
+        )
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BandHslShift) return false
+        val a = this.normalized12()
+        val b = other.normalized12()
+        return a.hueDeg.contentEquals(b.hueDeg) &&
+            a.satScale.contentEquals(b.satScale) &&
+            a.lumOffset.contentEquals(b.lumOffset)
+    }
+
+    override fun hashCode(): Int {
+        val n = normalized12()
+        var res = n.hueDeg.contentHashCode()
+        res = 31 * res + n.satScale.contentHashCode()
+        res = 31 * res + n.lumOffset.contentHashCode()
+        return res
+    }
+
+    companion object {
+        // Legacy 6-band centers: Red(25°), Yellow(85°), Green(142°), Cyan(198°), Blue(258°), Magenta(322°)
+        private val LEGACY_6_CENTERS = floatArrayOf(25f, 85f, 142f, 198f, 258f, 322f)
+
+        fun upgradeArrayTo12Bands(src: FloatArray, defaultVal: Float): FloatArray {
+            if (src.size == SPECTRAL_BAND_COUNT) return src.copyOf()
+            if (src.size != LEGACY_BAND_COUNT) {
+                return FloatArray(SPECTRAL_BAND_COUNT) { idx -> src.getOrNull(idx) ?: defaultVal }
+            }
+            return FloatArray(SPECTRAL_BAND_COUNT) { band12 ->
+                val targetAngle = band12 * 30f
+                interpolateFromLegacy6(targetAngle, src)
+            }
+        }
+
+        private fun interpolateFromLegacy6(angleDeg: Float, values6: FloatArray): Float {
+            // Locate bracketing interval [c0, c1] around the 360° hue circle
+            var idx0 = 5
+            var idx1 = 0
+            var span = (360f - LEGACY_6_CENTERS[5]) + LEGACY_6_CENTERS[0] // 38°+25° = 63°
+            var offset = if (angleDeg >= LEGACY_6_CENTERS[5]) {
+                angleDeg - LEGACY_6_CENTERS[5]
+            } else {
+                (360f - LEGACY_6_CENTERS[5]) + angleDeg
+            }
+
+            for (i in 0 until 5) {
+                val c0 = LEGACY_6_CENTERS[i]
+                val c1 = LEGACY_6_CENTERS[i + 1]
+                if (angleDeg in c0..c1) {
+                    idx0 = i
+                    idx1 = i + 1
+                    span = c1 - c0
+                    offset = angleDeg - c0
+                    break
+                }
+            }
+
+            val tLinear = (offset / span.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val tCos = 0.5f * (1f - cos(tLinear * PI.toFloat()))
+            return values6[idx0] * (1f - tCos) + values6[idx1] * tCos
+        }
+    }
+}
+
+data class EditSliders(
+    val intensity: Float = 1.0f,
+    val opticalPopDeDigitalize: Float = 0.72f,
+    val skinToneLock: Float = 0.85f,
+    val microTextureGrain: Float = 0.42f,
+    val emulsionHalation: Float = 0.32f,
+    val warmthBias: Float = 0.0f,
+    val lensFalloff: Float = 0.38f,
+    val isMonochromeOverride: Boolean = false,
+    val opticalFrameStamp: Boolean = false,
+    val applySignatureTaste: Boolean = false
+)
+
+data class ExifInspectionResult(
+    val make: String,
+    val model: String,
+    val software: String,
+    val exifSignatureKey: String,
+    val displaySourceLabel: String,
+    val focalLength35mm: Int,
+    val subLens: SubLensCategory,
+    val fNumber: Float,
+    val iso: Int,
+    val shutterSpeed: String,
+    val detectedLighting: LightingBucket,
+    val isInternalLockedPipeline: Boolean,
+    val rawFocalLengthMm: Float = 0f,
+    val rawExposureTimeSec: String = "",
+    val dateTimeOriginal: String = "",
+    val imageWidthPx: Int = 0,
+    val imageHeightPx: Int = 0
+) {
+    val estimatedMegapixels: Float
+        get() = if (imageWidthPx > 0 && imageHeightPx > 0) {
+            (imageWidthPx.toLong() * imageHeightPx.toLong()) / 1_000_000f
+        } else {
+            12f
+        }
+}
+
+data class ImageOpticalStats(
+    val oklabMeanL: Float,
+    val oklabStdL: Float,
+    val oklabMeanA: Float,
+    val oklabStdA: Float,
+    val oklabMeanB: Float,
+    val oklabStdB: Float,
+    val quantileP05: Float,
+    val quantileP25: Float,
+    val quantileP50: Float,
+    val quantileP75: Float,
+    val quantileP95: Float,
+    val hfSharpnessIndex: Float,
+    val mfPopIndex: Float,
+    val shadowSmoothness: Float,
+    val haloOvershootIndex: Float = 0.35f,
+    val microVarianceDeficit: Float = 0.25f,
+    val skinHueDeg: Float = 52f,
+    val skinChroma: Float = 0.082f,
+    val skinBiasDeltaL: Float = 0f,
+    val skinBiasDeltaChroma: Float = 0f,
+    val bandSaturationMean: FloatArray = FloatArray(SPECTRAL_BAND_COUNT) { 0.10f },
+    val bandHueBiasDeg: FloatArray = FloatArray(SPECTRAL_BAND_COUNT),
+    val histR: IntArray = IntArray(64),
+    val histG: IntArray = IntArray(64),
+    val histB: IntArray = IntArray(64)
+)

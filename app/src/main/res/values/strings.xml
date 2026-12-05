@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">G-ColorLab</string>
+    <string name="nav_hub">Studio</string>
+    <string name="nav_dna_lab">DNA Lab</string>
+    <string name="nav_camera">Kamera</string>
+    <string name="nav_darkroom">Darkroom</string>
+    <string name="hub_subtitle">Lifelong Optical Physics &amp; Dual-DNA Color Science</string>
+    <string name="action_shoot_locked_isp">Kamera Locked-ISP</string>
+    <string name="action_import_gallery">Impor Foto Galeri</string>
+    <string name="action_backup_vault">Ekspor .gclab</string>
+    <string name="action_restore_vault">Impor .gclab</string>
+    <string name="cd_hero_banner">Ilustrasi lensa rangefinder ruang gelap G-ColorLab</string>
+    <string name="cd_dna_banner">Spektrum prisma optik kalibrasi DNA sensor</string>
+    <string name="cd_shutter_button">Ambil foto dengan karakter kamera aktif</string>
+    <string name="cd_switch_camera">Ganti kamera depan atau belakang</string>
+    <string name="cd_compare_split">Tahan atau geser untuk membandingkan foto sebelum dan sesudah</string>
+</resources>

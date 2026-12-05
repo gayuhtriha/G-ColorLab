@@ -9,9 +9,12 @@ import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.util.Log
 import com.example.model.SensorTextureType
+import kotlinx.coroutines.CancellationException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 
@@ -34,26 +37,135 @@ object GpuTiledOpticalRenderer {
          1f,  1f
     )
 
+    private val glWorkerExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GColorLab-PersistentEGL14").apply {
+            isDaemon = true
+        }
+    }
+
+    @Volatile
+    private var eglUnavailableOnDevice: Boolean = false
+
+    @Volatile
+    private var eglSessionInitialized: Boolean = false
+
+    // Strictly confined to "GColorLab-PersistentEGL14" worker thread
+    private var workerSession: PersistentEglSession? = null
+
+    private class PersistentEglSession(
+        val display: EGLDisplay,
+        val context: EGLContext,
+        val surface: EGLSurface,
+        val progLinear: Int,
+        val progBlur: Int,
+        val progHalMask: Int,
+        val progReconstruct: Int,
+        val quadVbo: Int,
+        val texInput: Int,
+        val texLinear: Int,
+        val texBlurTemp: Int,
+        val texLumFine: Int,
+        val texLumMed: Int,
+        val texHalSpread: Int,
+        val texGainmap: Int,
+        val texOut: Int,
+        val fboLinear: Int,
+        val fboBlurTemp: Int,
+        val fboLumFine: Int,
+        val fboLumMed: Int,
+        val fboHalSpread: Int,
+        val fboOut: Int
+    ) {
+        var allocatedW: Int = -1
+        var allocatedH: Int = -1
+        var allocatedFp16: Boolean? = null
+        var fp16UnsupportedByFbo: Boolean = false
+
+        var bufferCapacityPixels: Int = 0
+        var argbTileBuf: IntArray = IntArray(0)
+        var rgbaUploadBuf: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+        var rgbaReadbackBuf: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+        var gainmapFloatMask: FloatArray = FloatArray(0)
+        var gainmapUploadBuf: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+
+        fun ensureStagingCapacity(requiredPixels: Int) {
+            if (requiredPixels <= bufferCapacityPixels) return
+            bufferCapacityPixels = requiredPixels
+            argbTileBuf = IntArray(requiredPixels)
+            rgbaUploadBuf = ByteBuffer.allocateDirect(requiredPixels * 4).order(ByteOrder.nativeOrder())
+            rgbaReadbackBuf = ByteBuffer.allocateDirect(requiredPixels * 4).order(ByteOrder.nativeOrder())
+            gainmapFloatMask = FloatArray(requiredPixels)
+            gainmapUploadBuf = ByteBuffer.allocateDirect(requiredPixels * 4).order(ByteOrder.nativeOrder())
+        }
+    }
+
+    fun isPersistentWorkerReady(): Boolean = eglSessionInitialized && !eglUnavailableOnDevice
+
     fun renderTiledOrNull(
         input: Bitmap,
         params: ResolvedOpticalParams
     ): Bitmap? {
-        if (!params.preferGpu) return null
+        if (!params.preferGpu || eglUnavailableOnDevice) return null
+
+        val task = Callable<Bitmap?> {
+            if (Thread.currentThread().isInterrupted) return@Callable null
+            renderOnGlWorkerThread(input, params)
+        }
+        val future = try {
+            glWorkerExecutor.submit(task)
+        } catch (_: Throwable) {
+            return null
+        }
+
+        return try {
+            future.get()
+        } catch (ie: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            throw CancellationException("Persistent EGL14 render cancelled by newer slider frame", ie)
+        } catch (ce: CancellationException) {
+            future.cancel(true)
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Persistent GLES 3.0 worker failed; falling back to CPU tiled engine", t)
+            null
+        }
+    }
+
+    private fun ensureWorkerSessionInitialized(): PersistentEglSession? {
+        workerSession?.let { existing ->
+            if (EGL14.eglGetCurrentContext() == existing.context) {
+                return existing
+            }
+            if (EGL14.eglMakeCurrent(existing.display, existing.surface, existing.surface, existing.context)) {
+                return existing
+            }
+            // Context lost; tear down cleanly before attempting 1 fresh re-init
+            destroyWorkerSession(existing)
+            workerSession = null
+        }
+
+        if (eglUnavailableOnDevice) return null
 
         var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         var surface: EGLSurface = EGL14.EGL_NO_SURFACE
         var context: EGLContext = EGL14.EGL_NO_CONTEXT
-
-        val texturesToDelete = mutableListOf<Int>()
-        val fbosToDelete = mutableListOf<Int>()
-        val programsToDelete = mutableListOf<Int>()
-        val vbosToDelete = mutableListOf<Int>()
+        val programs = mutableListOf<Int>()
+        var quadVbo = 0
+        val texIds = IntArray(8)
+        val fboIds = IntArray(6)
 
         try {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == EGL14.EGL_NO_DISPLAY) return null
+            if (display == null || display == EGL14.EGL_NO_DISPLAY) {
+                eglUnavailableOnDevice = true
+                return null
+            }
             val ver = IntArray(2)
-            if (!EGL14.eglInitialize(display, ver, 0, ver, 1)) return null
+            if (!EGL14.eglInitialize(display, ver, 0, ver, 1)) {
+                eglUnavailableOnDevice = true
+                return null
+            }
 
             val configAttribs = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -69,26 +181,37 @@ object GpuTiledOpticalRenderer {
             if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
                 numConfigs[0] <= 0 || configs[0] == null
             ) {
+                eglUnavailableOnDevice = true
+                EGL14.eglTerminate(display)
                 return null
             }
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
             context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (context == EGL14.EGL_NO_CONTEXT) return null
+            if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+                eglUnavailableOnDevice = true
+                EGL14.eglTerminate(display)
+                return null
+            }
 
             val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 4, EGL14.EGL_HEIGHT, 4, EGL14.EGL_NONE)
             surface = EGL14.eglCreatePbufferSurface(display, configs[0], pbufAttribs, 0)
-            if (surface == EGL14.EGL_NO_SURFACE) return null
+            if (surface == null || surface == EGL14.EGL_NO_SURFACE ||
+                !EGL14.eglMakeCurrent(display, surface, surface, context)
+            ) {
+                eglUnavailableOnDevice = true
+                if (surface != null && surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                EGL14.eglDestroyContext(display, context)
+                EGL14.eglTerminate(display)
+                return null
+            }
 
-            if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return null
+            // Compile all 4 GLSL programs ONCE for the lifetime of the app process
+            val progLinear = createProgram(VS_QUAD, FS_STAGE1_LINEARIZE).also { if (it != 0) programs.add(it) else throw IllegalStateException("progLinear") }
+            val progBlur = createProgram(VS_QUAD, FS_SEPARABLE_BLUR).also { if (it != 0) programs.add(it) else throw IllegalStateException("progBlur") }
+            val progHalMask = createProgram(VS_QUAD, FS_HALATION_GATE).also { if (it != 0) programs.add(it) else throw IllegalStateException("progHalMask") }
+            val progReconstruct = createProgram(VS_QUAD, FS_RECONSTRUCT_ALL).also { if (it != 0) programs.add(it) else throw IllegalStateException("progReconstruct") }
 
-            // Compile shader programs
-            val progLinear = createProgram(VS_QUAD, FS_STAGE1_LINEARIZE).also { if (it != 0) programsToDelete.add(it) else return null }
-            val progBlur = createProgram(VS_QUAD, FS_SEPARABLE_BLUR).also { if (it != 0) programsToDelete.add(it) else return null }
-            val progHalMask = createProgram(VS_QUAD, FS_HALATION_GATE).also { if (it != 0) programsToDelete.add(it) else return null }
-            val progReconstruct = createProgram(VS_QUAD, FS_RECONSTRUCT_ALL).also { if (it != 0) programsToDelete.add(it) else return null }
-
-            // Setup fullscreen quad VBO
             val quadBuf: FloatBuffer = ByteBuffer.allocateDirect(FULLSCREEN_QUAD.size * 4)
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()
@@ -98,147 +221,228 @@ object GpuTiledOpticalRenderer {
                 }
             val vboArr = IntArray(1)
             GLES30.glGenBuffers(1, vboArr, 0)
-            val quadVbo = vboArr[0]
-            vbosToDelete.add(quadVbo)
+            quadVbo = vboArr[0]
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, FULLSCREEN_QUAD.size * 4, quadBuf, GLES30.GL_STATIC_DRAW)
 
-            val fullW = params.fullW
-            val fullH = params.fullH
-            val overlap = params.effectiveOverlapPx
-            val maxTileSide = params.computeTier.tileSizePx
-            val coreStep = max(256, maxTileSide - 2 * overlap)
-
-            val outBitmap = SixStageOpticalEngine.createCompatibleOutputBitmap(
-                width = fullW,
-                height = fullH,
-                preferDisplayP3 = params.supportsWideGamutP3
-            )
-
-            // Reusable CPU staging buffers sized to maxTileSide
-            val maxTilePixels = maxTileSide * maxTileSide
-            val argbTileBuf = IntArray(maxTilePixels)
-            val rgbaUploadBuf = ByteBuffer.allocateDirect(maxTilePixels * 4).order(ByteOrder.nativeOrder())
-            val rgbaReadbackBuf = ByteBuffer.allocateDirect(maxTilePixels * 4).order(ByteOrder.nativeOrder())
-            val gainmapFloatMask = FloatArray(maxTilePixels)
-            val gainmapUploadBuf = ByteBuffer.allocateDirect(maxTilePixels * 4).order(ByteOrder.nativeOrder())
-
-            val hasUltraHdr = UltraHdrGainmapHelper.hasUltraHdrGainmap(input)
-            var useFp16Fbo = params.computeTier.useFp16Buffer
-
-            // Allocate reusable textures & FBOs (resized per padded tile dimensions)
-            val texIds = IntArray(7)
-            GLES30.glGenTextures(7, texIds, 0)
-            texIds.forEach { texturesToDelete.add(it) }
-            val texInput = texIds[0]
-            val texLinear = texIds[1]
-            val texBlurTemp = texIds[2]
-            val texLumFine = texIds[3]
-            val texLumMed = texIds[4]
-            val texHalSpread = texIds[5]
-            val texGainmap = texIds[6]
-
-            val fboIds = IntArray(6)
+            GLES30.glGenTextures(8, texIds, 0)
             GLES30.glGenFramebuffers(6, fboIds, 0)
-            fboIds.forEach { fbosToDelete.add(it) }
-            val fboLinear = fboIds[0]
-            val fboBlurTemp = fboIds[1]
-            val fboLumFine = fboIds[2]
-            val fboLumMed = fboIds[3]
-            val fboHalSpread = fboIds[4]
-            val fboOut = fboIds[5]
-
-            val texOut = IntArray(1).also {
-                GLES30.glGenTextures(1, it, 0)
-                texturesToDelete.add(it[0])
-            }[0]
-
-            var allocatedW = -1
-            var allocatedH = -1
 
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             GLES30.glDisable(GLES30.GL_BLEND)
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
             GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
 
-            var coreY0 = 0
-            while (coreY0 < fullH) {
-                val coreY1 = min(fullH, coreY0 + coreStep)
-                val coreH = coreY1 - coreY0
-                val padY0 = max(0, coreY0 - overlap)
-                val padY1 = min(fullH, coreY1 + overlap)
-                val tileH = padY1 - padY0
-                val cropOffsetY = coreY0 - padY0
+            val session = PersistentEglSession(
+                display = display,
+                context = context,
+                surface = surface,
+                progLinear = progLinear,
+                progBlur = progBlur,
+                progHalMask = progHalMask,
+                progReconstruct = progReconstruct,
+                quadVbo = quadVbo,
+                texInput = texIds[0],
+                texLinear = texIds[1],
+                texBlurTemp = texIds[2],
+                texLumFine = texIds[3],
+                texLumMed = texIds[4],
+                texHalSpread = texIds[5],
+                texGainmap = texIds[6],
+                texOut = texIds[7],
+                fboLinear = fboIds[0],
+                fboBlurTemp = fboIds[1],
+                fboLumFine = fboIds[2],
+                fboLumMed = fboIds[3],
+                fboHalSpread = fboIds[4],
+                fboOut = fboIds[5]
+            )
+            workerSession = session
+            eglSessionInitialized = true
+            return session
+        } catch (t: Throwable) {
+            eglUnavailableOnDevice = true
+            try {
+                if (display != EGL14.EGL_NO_DISPLAY) {
+                    if (texIds.any { it != 0 }) GLES30.glDeleteTextures(texIds.size, texIds, 0)
+                    if (fboIds.any { it != 0 }) GLES30.glDeleteFramebuffers(fboIds.size, fboIds, 0)
+                    if (quadVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(quadVbo), 0)
+                    programs.forEach { if (it != 0) GLES30.glDeleteProgram(it) }
+                    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                    if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+                    EGL14.eglTerminate(display)
+                }
+            } catch (_: Throwable) {
+                // Safe no-op on headless JVM unit tests
+            }
+            return null
+        }
+    }
 
-                var coreX0 = 0
-                while (coreX0 < fullW) {
-                    val coreX1 = min(fullW, coreX0 + coreStep)
-                    val coreW = coreX1 - coreX0
-                    val padX0 = max(0, coreX0 - overlap)
-                    val padX1 = min(fullW, coreX1 + overlap)
-                    val tileW = padX1 - padX0
-                    val cropOffsetX = coreX0 - padX0
+    private fun destroyWorkerSession(s: PersistentEglSession) {
+        try {
+            GLES30.glDeleteTextures(
+                8,
+                intArrayOf(
+                    s.texInput, s.texLinear, s.texBlurTemp, s.texLumFine,
+                    s.texLumMed, s.texHalSpread, s.texGainmap, s.texOut
+                ),
+                0
+            )
+            GLES30.glDeleteFramebuffers(
+                6,
+                intArrayOf(
+                    s.fboLinear, s.fboBlurTemp, s.fboLumFine,
+                    s.fboLumMed, s.fboHalSpread, s.fboOut
+                ),
+                0
+            )
+            GLES30.glDeleteBuffers(1, intArrayOf(s.quadVbo), 0)
+            GLES30.glDeleteProgram(s.progLinear)
+            GLES30.glDeleteProgram(s.progBlur)
+            GLES30.glDeleteProgram(s.progHalMask)
+            GLES30.glDeleteProgram(s.progReconstruct)
+            EGL14.eglMakeCurrent(s.display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(s.display, s.surface)
+            EGL14.eglDestroyContext(s.display, s.context)
+            EGL14.eglTerminate(s.display)
+        } catch (_: Throwable) {
+            // Safe teardown
+        }
+    }
 
-                    if (tileW != allocatedW || tileH != allocatedH) {
-                        val fp16Ok = configureWorkingFbos(
-                            tileW = tileW,
-                            tileH = tileH,
-                            wantFp16 = useFp16Fbo,
-                            texLinear = texLinear, fboLinear = fboLinear,
-                            texBlurTemp = texBlurTemp, fboBlurTemp = fboBlurTemp,
-                            texLumFine = texLumFine, fboLumFine = fboLumFine,
-                            texLumMed = texLumMed, fboLumMed = fboLumMed,
-                            texHalSpread = texHalSpread, fboHalSpread = fboHalSpread,
-                            texOut = texOut, fboOut = fboOut
-                        )
-                        if (!fp16Ok && useFp16Fbo) {
-                            useFp16Fbo = false
-                            if (!configureWorkingFbos(
-                                    tileW = tileW,
-                                    tileH = tileH,
-                                    wantFp16 = false,
-                                    texLinear = texLinear, fboLinear = fboLinear,
-                                    texBlurTemp = texBlurTemp, fboBlurTemp = fboBlurTemp,
-                                    texLumFine = texLumFine, fboLumFine = fboLumFine,
-                                    texLumMed = texLumMed, fboLumMed = fboLumMed,
-                                    texHalSpread = texHalSpread, fboHalSpread = fboHalSpread,
-                                    texOut = texOut, fboOut = fboOut
-                                )
-                            ) {
-                                return null
-                            }
-                        } else if (!fp16Ok) {
+    private fun renderOnGlWorkerThread(
+        input: Bitmap,
+        params: ResolvedOpticalParams
+    ): Bitmap? {
+        if (input.isRecycled) return null
+        val session = ensureWorkerSessionInitialized() ?: return null
+
+        val fullW = params.fullW
+        val fullH = params.fullH
+        val overlap = params.effectiveOverlapPx
+        val maxTileSide = params.computeTier.tileSizePx
+        val coreStep = max(256, maxTileSide - 2 * overlap)
+
+        // Reuse staging buffers when capacity >= current frame's largest tile
+        val actualMaxTileW = min(fullW, maxTileSide)
+        val actualMaxTileH = min(fullH, maxTileSide)
+        session.ensureStagingCapacity(actualMaxTileW * actualMaxTileH)
+
+        val argbTileBuf = session.argbTileBuf
+        val rgbaUploadBuf = session.rgbaUploadBuf
+        val rgbaReadbackBuf = session.rgbaReadbackBuf
+        val gainmapFloatMask = session.gainmapFloatMask
+        val gainmapUploadBuf = session.gainmapUploadBuf
+
+        val outBitmap = SixStageOpticalEngine.createCompatibleOutputBitmap(
+            width = fullW,
+            height = fullH,
+            preferDisplayP3 = params.supportsWideGamutP3
+        )
+
+        val hasUltraHdr = UltraHdrGainmapHelper.hasUltraHdrGainmap(input)
+        var useFp16Fbo = params.computeTier.useFp16Buffer && !session.fp16UnsupportedByFbo
+
+        var coreY0 = 0
+        while (coreY0 < fullH) {
+            if (Thread.currentThread().isInterrupted) {
+                outBitmap.recycle()
+                return null
+            }
+            val coreY1 = min(fullH, coreY0 + coreStep)
+            val coreH = coreY1 - coreY0
+            val padY0 = max(0, coreY0 - overlap)
+            val padY1 = min(fullH, coreY1 + overlap)
+            val tileH = padY1 - padY0
+            val cropOffsetY = coreY0 - padY0
+
+            var coreX0 = 0
+            while (coreX0 < fullW) {
+                if (Thread.currentThread().isInterrupted) {
+                    outBitmap.recycle()
+                    return null
+                }
+                val coreX1 = min(fullW, coreX0 + coreStep)
+                val coreW = coreX1 - coreX0
+                val padX0 = max(0, coreX0 - overlap)
+                val padX1 = min(fullW, coreX1 + overlap)
+                val tileW = padX1 - padX0
+                val cropOffsetX = coreX0 - padX0
+
+                // Reuse FBO attachments across frames whenever tileW, tileH, and FP16 precision match!
+                if (tileW != session.allocatedW || tileH != session.allocatedH || session.allocatedFp16 != useFp16Fbo) {
+                    val fp16Ok = configureWorkingFbos(
+                        tileW = tileW,
+                        tileH = tileH,
+                        wantFp16 = useFp16Fbo,
+                        texLinear = session.texLinear, fboLinear = session.fboLinear,
+                        texBlurTemp = session.texBlurTemp, fboBlurTemp = session.fboBlurTemp,
+                        texLumFine = session.texLumFine, fboLumFine = session.fboLumFine,
+                        texLumMed = session.texLumMed, fboLumMed = session.fboLumMed,
+                        texHalSpread = session.texHalSpread, fboHalSpread = session.fboHalSpread,
+                        texOut = session.texOut, fboOut = session.fboOut
+                    )
+                    if (!fp16Ok && useFp16Fbo) {
+                        session.fp16UnsupportedByFbo = true
+                        useFp16Fbo = false
+                        if (!configureWorkingFbos(
+                                tileW = tileW,
+                                tileH = tileH,
+                                wantFp16 = false,
+                                texLinear = session.texLinear, fboLinear = session.fboLinear,
+                                texBlurTemp = session.texBlurTemp, fboBlurTemp = session.fboBlurTemp,
+                                texLumFine = session.texLumFine, fboLumFine = session.fboLumFine,
+                                texLumMed = session.texLumMed, fboLumMed = session.fboLumMed,
+                                texHalSpread = session.texHalSpread, fboHalSpread = session.fboHalSpread,
+                                texOut = session.texOut, fboOut = session.fboOut
+                            )
+                        ) {
+                            outBitmap.recycle()
                             return null
                         }
-                        allocatedW = tileW
-                        allocatedH = tileH
+                    } else if (!fp16Ok) {
+                        outBitmap.recycle()
+                        return null
                     }
+                    session.allocatedW = tileW
+                    session.allocatedH = tileH
+                    session.allocatedFp16 = useFp16Fbo
+                }
 
-                    // Upload padded input tile
+                // Upload padded input tile
+                synchronized(input) {
+                    if (input.isRecycled) {
+                        outBitmap.recycle()
+                        return null
+                    }
                     input.getPixels(argbTileBuf, 0, tileW, padX0, padY0, tileW, tileH)
-                    val tileCount = tileW * tileH
-                    rgbaUploadBuf.clear()
-                    val srgbLut = OklabAndStatsAnalyzer.SRGB_TO_LINEAR
-                    for (i in 0 until tileCount) {
-                        val px = argbTileBuf[i]
-                        val r8 = (px shr 16) and 0xFF
-                        val g8 = (px shr 8) and 0xFF
-                        val b8 = px and 0xFF
-                        rgbaUploadBuf.put(r8.toByte())
-                        rgbaUploadBuf.put(g8.toByte())
-                        rgbaUploadBuf.put(b8.toByte())
-                        rgbaUploadBuf.put(0xFF.toByte())
-                        if (hasUltraHdr) {
-                            val rLin = srgbLut[r8] * params.rGain
-                            val gLin = srgbLut[g8] * params.gGain
-                            val bLin = srgbLut[b8] * params.bGain
-                            gainmapFloatMask[i] = 0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin
-                        }
+                }
+                val tileCount = tileW * tileH
+                rgbaUploadBuf.clear()
+                val srgbLut = OklabAndStatsAnalyzer.SRGB_TO_LINEAR
+                for (i in 0 until tileCount) {
+                    val px = argbTileBuf[i]
+                    val r8 = (px shr 16) and 0xFF
+                    val g8 = (px shr 8) and 0xFF
+                    val b8 = px and 0xFF
+                    rgbaUploadBuf.put(r8.toByte())
+                    rgbaUploadBuf.put(g8.toByte())
+                    rgbaUploadBuf.put(b8.toByte())
+                    rgbaUploadBuf.put(0xFF.toByte())
+                    if (hasUltraHdr) {
+                        val rLin = srgbLut[r8] * params.rGain
+                        val gLin = srgbLut[g8] * params.gGain
+                        val bLin = srgbLut[b8] * params.bGain
+                        gainmapFloatMask[i] = 0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin
                     }
-                    rgbaUploadBuf.position(0)
-                    uploadRgba8Texture(texInput, tileW, tileH, rgbaUploadBuf)
+                }
+                rgbaUploadBuf.position(0)
+                uploadRgba8Texture(session.texInput, tileW, tileH, rgbaUploadBuf)
 
-                    val gainmapExtracted = if (hasUltraHdr && params.effHalation > 0.02f) {
+                val gainmapExtracted = if (hasUltraHdr && params.effHalation > 0.02f) {
+                    synchronized(input) {
                         UltraHdrGainmapHelper.extractTileGainmapHalationMask(
                             fullBitmap = input,
                             baseLumTile = gainmapFloatMask,
@@ -248,170 +452,139 @@ object GpuTiledOpticalRenderer {
                             tileH = tileH,
                             outMask = gainmapFloatMask
                         )
-                    } else {
-                        false
                     }
+                } else {
+                    false
+                }
 
-                    if (gainmapExtracted) {
-                        gainmapUploadBuf.clear()
-                        for (i in 0 until tileCount) {
-                            val enc = ((gainmapFloatMask[i] / 1.8f).coerceIn(0f, 1f) * 255f + 0.5f)
-                                .toInt().coerceIn(0, 255).toByte()
-                            gainmapUploadBuf.put(enc)
-                            gainmapUploadBuf.put(enc)
-                            gainmapUploadBuf.put(enc)
-                            gainmapUploadBuf.put(0xFF.toByte())
-                        }
-                        gainmapUploadBuf.position(0)
-                        uploadRgba8Texture(texGainmap, tileW, tileH, gainmapUploadBuf)
+                if (gainmapExtracted) {
+                    gainmapUploadBuf.clear()
+                    for (i in 0 until tileCount) {
+                        val enc = ((gainmapFloatMask[i] / 1.8f).coerceIn(0f, 1f) * 255f + 0.5f)
+                            .toInt().coerceIn(0, 255).toByte()
+                        gainmapUploadBuf.put(enc)
+                        gainmapUploadBuf.put(enc)
+                        gainmapUploadBuf.put(enc)
+                        gainmapUploadBuf.put(0xFF.toByte())
                     }
+                    gainmapUploadBuf.position(0)
+                    uploadRgba8Texture(session.texGainmap, tileW, tileH, gainmapUploadBuf)
+                }
 
-                    GLES30.glViewport(0, 0, tileW, tileH)
-                    val rgbaScale = if (useFp16Fbo) 1.0f else 0.5f // Prevents >1.0 WB gain clipping on RGBA8 Legacy tier
+                GLES30.glViewport(0, 0, tileW, tileH)
+                val rgbaScale = if (useFp16Fbo) 1.0f else 0.5f
 
-                    // PASS 1: Linearize + Source WB Neutralize -> fboLinear (r, g, b, baseLum)
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboLinear)
-                    GLES30.glUseProgram(progLinear)
-                    bindQuad(progLinear, quadVbo)
-                    bindTex2D(progLinear, "uInputTex", 0, texInput)
-                    GLES30.glUniform3f(
-                        GLES30.glGetUniformLocation(progLinear, "uWbGain"),
-                        params.rGain * rgbaScale,
-                        params.gGain * rgbaScale,
-                        params.bGain * rgbaScale
+                // PASS 1: Linearize + Source WB Neutralize -> fboLinear
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboLinear)
+                GLES30.glUseProgram(session.progLinear)
+                bindQuad(session.progLinear, session.quadVbo)
+                bindTex2D(session.progLinear, "uInputTex", 0, session.texInput)
+                GLES30.glUniform3f(
+                    GLES30.glGetUniformLocation(session.progLinear, "uWbGain"),
+                    params.rGain * rgbaScale,
+                    params.gGain * rgbaScale,
+                    params.bGain * rgbaScale
+                )
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+                // PASS 2: Separable Box Blur for lumFine (rFine) and lumMed (rMed)
+                runSeparableBlurPass(
+                    progBlur = session.progBlur,
+                    quadVbo = session.quadVbo,
+                    srcTex = session.texLinear,
+                    srcChannel = 3,
+                    tempTex = session.texBlurTemp,
+                    tempFbo = session.fboBlurTemp,
+                    dstFbo = session.fboLumFine,
+                    tileW = tileW,
+                    tileH = tileH,
+                    radius = params.rFine
+                )
+                runSeparableBlurPass(
+                    progBlur = session.progBlur,
+                    quadVbo = session.quadVbo,
+                    srcTex = session.texLumFine,
+                    srcChannel = 0,
+                    tempTex = session.texBlurTemp,
+                    tempFbo = session.fboBlurTemp,
+                    dstFbo = session.fboLumMed,
+                    tileW = tileW,
+                    tileH = tileH,
+                    radius = params.rMed
+                )
+
+                // PASS 3: Specular Halation Gate + Blur
+                if (params.effHalation > 0.02f) {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboHalSpread)
+                    GLES30.glUseProgram(session.progHalMask)
+                    bindQuad(session.progHalMask, session.quadVbo)
+                    bindTex2D(session.progHalMask, "uLinearTex", 0, session.texLinear)
+                    bindTex2D(session.progHalMask, "uLumMedTex", 1, session.texLumMed)
+                    bindTex2D(session.progHalMask, "uGainmapTex", 2, if (gainmapExtracted) session.texGainmap else session.texInput)
+                    GLES30.glUniform1i(
+                        GLES30.glGetUniformLocation(session.progHalMask, "uUseGainmap"),
+                        if (gainmapExtracted) 1 else 0
+                    )
+                    GLES30.glUniform1f(
+                        GLES30.glGetUniformLocation(session.progHalMask, "uInvScale"),
+                        1f / rgbaScale
                     )
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
-                    // PASS 2: Separable Box Blur for lumFine (rFine) and lumMed (rMed)
                     runSeparableBlurPass(
-                        progBlur = progBlur,
-                        quadVbo = quadVbo,
-                        srcTex = texLinear,
-                        srcChannel = 3, // alpha channel holds baseLum
-                        tempTex = texBlurTemp,
-                        tempFbo = fboBlurTemp,
-                        dstFbo = fboLumFine,
-                        tileW = tileW,
-                        tileH = tileH,
-                        radius = params.rFine
-                    )
-                    runSeparableBlurPass(
-                        progBlur = progBlur,
-                        quadVbo = quadVbo,
-                        srcTex = texLumFine,
+                        progBlur = session.progBlur,
+                        quadVbo = session.quadVbo,
+                        srcTex = session.texHalSpread,
                         srcChannel = 0,
-                        tempTex = texBlurTemp,
-                        tempFbo = fboBlurTemp,
-                        dstFbo = fboLumMed,
+                        tempTex = session.texBlurTemp,
+                        tempFbo = session.fboBlurTemp,
+                        dstFbo = session.fboHalSpread,
                         tileW = tileW,
                         tileH = tileH,
-                        radius = params.rMed
+                        radius = params.rHalation
                     )
-
-                    // PASS 3: Specular Halation Gate (Ultra HDR Gainmap OR SDR 0.85 + Local-Contrast Gate) + Blur
-                    if (params.effHalation > 0.02f) {
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboHalSpread)
-                        GLES30.glUseProgram(progHalMask)
-                        bindQuad(progHalMask, quadVbo)
-                        bindTex2D(progHalMask, "uLinearTex", 0, texLinear)
-                        bindTex2D(progHalMask, "uLumMedTex", 1, texLumMed)
-                        bindTex2D(progHalMask, "uGainmapTex", 2, if (gainmapExtracted) texGainmap else texInput)
-                        GLES30.glUniform1i(
-                            GLES30.glGetUniformLocation(progHalMask, "uUseGainmap"),
-                            if (gainmapExtracted) 1 else 0
-                        )
-                        GLES30.glUniform1f(
-                            GLES30.glGetUniformLocation(progHalMask, "uInvScale"),
-                            1f / rgbaScale
-                        )
-                        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-
-                        runSeparableBlurPass(
-                            progBlur = progBlur,
-                            quadVbo = quadVbo,
-                            srcTex = texHalSpread,
-                            srcChannel = 0,
-                            tempTex = texBlurTemp,
-                            tempFbo = fboBlurTemp,
-                            dstFbo = fboHalSpread,
-                            tileW = tileW,
-                            tileH = tileH,
-                            radius = params.rHalation
-                        )
-                    }
-
-                    // PASS 4: Full 6-Stage Reconstruction -> fboOut
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboOut)
-                    GLES30.glUseProgram(progReconstruct)
-                    bindQuad(progReconstruct, quadVbo)
-                    bindTex2D(progReconstruct, "uLinearTex", 0, texLinear)
-                    bindTex2D(progReconstruct, "uLumFineTex", 1, texLumFine)
-                    bindTex2D(progReconstruct, "uLumMedTex", 2, texLumMed)
-                    bindTex2D(progReconstruct, "uHalSpreadTex", 3, texHalSpread)
-
-                    bindReconstructUniforms(progReconstruct, params, padX0, padY0, tileW, tileH, 1f / rgbaScale)
-                    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-
-                    // Overlap-cropped Readback of ONLY [cropOffsetX..cropOffsetX+coreW, cropOffsetY..cropOffsetY+coreH]
-                    rgbaReadbackBuf.clear()
-                    GLES30.glReadPixels(
-                        cropOffsetX,
-                        cropOffsetY,
-                        coreW,
-                        coreH,
-                        GLES30.GL_RGBA,
-                        GLES30.GL_UNSIGNED_BYTE,
-                        rgbaReadbackBuf
-                    )
-                    rgbaReadbackBuf.position(0)
-                    val corePixels = coreW * coreH
-                    for (i in 0 until corePixels) {
-                        val r8 = rgbaReadbackBuf.get().toInt() and 0xFF
-                        val g8 = rgbaReadbackBuf.get().toInt() and 0xFF
-                        val b8 = rgbaReadbackBuf.get().toInt() and 0xFF
-                        rgbaReadbackBuf.get() // skip alpha
-                        argbTileBuf[i] = (0xFF shl 24) or (r8 shl 16) or (g8 shl 8) or b8
-                    }
-                    outBitmap.setPixels(argbTileBuf, 0, coreW, coreX0, coreY0, coreW, coreH)
-
-                    coreX0 = coreX1
                 }
-                coreY0 = coreY1
-            }
 
-            return outBitmap
-        } catch (t: Throwable) {
-            Log.w(TAG, "Offscreen GLES 3.0 pipeline unavailable or aborted; falling back to CPU tiled engine", t)
-            return null
-        } finally {
-            try {
-                if (display != EGL14.EGL_NO_DISPLAY) {
-                    if (texturesToDelete.isNotEmpty()) {
-                        GLES30.glDeleteTextures(texturesToDelete.size, texturesToDelete.toIntArray(), 0)
-                    }
-                    if (fbosToDelete.isNotEmpty()) {
-                        GLES30.glDeleteFramebuffers(fbosToDelete.size, fbosToDelete.toIntArray(), 0)
-                    }
-                    if (vbosToDelete.isNotEmpty()) {
-                        GLES30.glDeleteBuffers(vbosToDelete.size, vbosToDelete.toIntArray(), 0)
-                    }
-                    programsToDelete.forEach { prog ->
-                        if (prog != 0) GLES30.glDeleteProgram(prog)
-                    }
-                    EGL14.eglMakeCurrent(
-                        display,
-                        EGL14.EGL_NO_SURFACE,
-                        EGL14.EGL_NO_SURFACE,
-                        EGL14.EGL_NO_CONTEXT
-                    )
-                    if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
-                    if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-                    EGL14.eglTerminate(display)
+                // PASS 4: Full 6-Stage Reconstruction -> fboOut
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, session.fboOut)
+                GLES30.glUseProgram(session.progReconstruct)
+                bindQuad(session.progReconstruct, session.quadVbo)
+                bindTex2D(session.progReconstruct, "uLinearTex", 0, session.texLinear)
+                bindTex2D(session.progReconstruct, "uLumFineTex", 1, session.texLumFine)
+                bindTex2D(session.progReconstruct, "uLumMedTex", 2, session.texLumMed)
+                bindTex2D(session.progReconstruct, "uHalSpreadTex", 3, session.texHalSpread)
+
+                bindReconstructUniforms(session.progReconstruct, params, padX0, padY0, tileW, tileH, 1f / rgbaScale)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+                // Overlap-cropped Readback
+                rgbaReadbackBuf.clear()
+                GLES30.glReadPixels(
+                    cropOffsetX,
+                    cropOffsetY,
+                    coreW,
+                    coreH,
+                    GLES30.GL_RGBA,
+                    GLES30.GL_UNSIGNED_BYTE,
+                    rgbaReadbackBuf
+                )
+                rgbaReadbackBuf.position(0)
+                val corePixels = coreW * coreH
+                for (i in 0 until corePixels) {
+                    val r8 = rgbaReadbackBuf.get().toInt() and 0xFF
+                    val g8 = rgbaReadbackBuf.get().toInt() and 0xFF
+                    val b8 = rgbaReadbackBuf.get().toInt() and 0xFF
+                    rgbaReadbackBuf.get() // skip alpha
+                    argbTileBuf[i] = (0xFF shl 24) or (r8 shl 16) or (g8 shl 8) or b8
                 }
-            } catch (_: Throwable) {
-                // Safe teardown on headless JVM
+                outBitmap.setPixels(argbTileBuf, 0, coreW, coreX0, coreY0, coreW, coreH)
+
+                coreX0 = coreX1
             }
+            coreY0 = coreY1
         }
+
+        return outBitmap
     }
 
     private fun configureWorkingFbos(

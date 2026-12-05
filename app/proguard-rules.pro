@@ -7,14 +7,17 @@
 # 1. Room v2 Database, Entities, and DAOs
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep @androidx.room.Entity class com.example.data.** { *; }
+-keep class com.example.data.*Entity { *; }
 -keep @androidx.room.Dao interface com.example.data.** { *; }
 -keep class com.example.data.*_Impl { *; }
 
-# 2. Core Domain & Enum Serialization (Vault .gclab + Optical Engine)
+# 2. Core Domain, Enum Serialization & API 34+ Gainmap Helper (Vault .gclab + Optical Engine)
+-keep class com.example.model.** { *; }
 -keepclassmembers enum com.example.model.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
+-keep class com.example.engine.UltraHdrGainmapHelper** { *; }
 -keep class com.example.ai.** { *; }
 
 # 3. Firebase AI Logic, App Check, & Reflective Firebase Remote Config Bridge
@@ -37,7 +40,8 @@
     public ** serializer();
 }
 
-# 5. CameraX & Camera2 Interop + ExifInterface
+# 5. Native Camera2, CameraX Interop & ExifInterface
+-keep class android.hardware.camera2.** { *; }
 -keep class androidx.camera.** { *; }
 -dontwarn androidx.camera.**
 -keep class android.media.ExifInterface { *; }

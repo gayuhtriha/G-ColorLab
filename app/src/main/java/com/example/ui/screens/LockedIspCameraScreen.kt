@@ -2,26 +2,16 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Matrix
-import android.util.Log
+import android.os.Build
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -47,6 +37,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,12 +47,15 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,27 +75,23 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
-import com.example.engine.CameraLensRouter
 import com.example.engine.CapturedLensMetadata
-import com.example.engine.LensSwitchTopology
+import com.example.engine.DirectCamera2Controller
+import com.example.engine.DirectCamera2Math
 import com.example.engine.VolumeShutterController
 import com.example.model.CameraAspectMode
+import com.example.model.CameraFlashMode
 import kotlinx.coroutines.delay
-import java.util.concurrent.TimeUnit
-
-private data class CameraSessionBindKey(
-    val lensFacing: Int,
-    val logicalCameraId: String,
-    val physicalCameraId: String?,
-    val preserveHalSatPipeline: Boolean
-)
+import java.util.Locale
+import kotlin.math.abs
 
 @SuppressLint("ClickableViewAccessibility")
-@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun LockedIspCameraScreen(
     internalSourceDna: SourceSensorDnaEntity?,
@@ -135,14 +127,14 @@ fun LockedIspCameraScreen(
         }
     }
 
-    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var lensFacing by remember { mutableIntStateOf(DirectCamera2Math.FACING_BACK) }
     var selectedLensKey by remember { mutableStateOf("1x") }
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var blockedPhysicalIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var observedPrimaryMinZoom by remember(lensFacing) { mutableStateOf<Float?>(null) }
+    var blockedCameraIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var localLensNotice by remember { mutableStateOf<String?>(null) }
     var focusTapPointPx by remember { mutableStateOf<Offset?>(null) }
+    var evStops by remember { mutableFloatStateOf(0f) }
+    var flashMode by remember { mutableStateOf(CameraFlashMode.OFF) }
+    var localCaptureBusy by remember { mutableStateOf(false) }
 
     LaunchedEffect(focusTapPointPx) {
         if (focusTapPointPx != null) {
@@ -190,7 +182,7 @@ fun LockedIspCameraScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "G-ColorLab mengunci parameter post-processing sensor sesuai kapabilitas HAL perangkat agar kalibrasi dan pemotretan langsung berada di 1 database murni yang 100% identik.",
+                        text = "G-ColorLab menggunakan native Camera2 untuk membuka seluruh lensa optik perangkat (0.6x, 1x, 2x) dan mengunci post-processing sensor secara presisi.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -210,189 +202,113 @@ fun LockedIspCameraScreen(
         return
     }
 
-    // Acquire ProcessCameraProvider once permission is granted
-    LaunchedEffect(hasCameraPermission) {
-        if (!hasCameraPermission) return@LaunchedEffect
-        val future = ProcessCameraProvider.getInstance(context)
-        future.addListener(
-            {
-                runCatching { future.get() }.getOrNull()?.let { provider ->
-                    cameraProvider = provider
-                }
-            },
-            ContextCompat.getMainExecutor(context)
-        )
-    }
-
-    val lensRig = remember(lensFacing, cameraProvider, blockedPhysicalIds, observedPrimaryMinZoom) {
-        CameraLensRouter.discoverRig(
+    val camera2Rig = remember(blockedCameraIds) {
+        DirectCamera2Controller.discoverRig(
             context = context,
-            provider = cameraProvider,
-            selectorLensFacing = lensFacing,
-            blockedPhysicalIds = blockedPhysicalIds,
-            overridePrimaryMinZoom = observedPrimaryMinZoom
+            blockedCameraIds = blockedCameraIds
         )
     }
 
-    val activeOption = remember(lensRig, selectedLensKey) {
-        lensRig.optionForKeyOrDefault(selectedLensKey)
+    val activeFacingOptions = remember(camera2Rig, lensFacing) {
+        camera2Rig.optionsForFacing(lensFacing)
     }
 
-    val bindSessionKey = remember(
-        lensFacing,
-        activeOption.logicalCameraId,
-        activeOption.physicalCameraId,
-        activeOption.preserveHalSatPipeline
-    ) {
-        CameraSessionBindKey(
-            lensFacing = lensFacing,
-            logicalCameraId = activeOption.logicalCameraId,
-            physicalCameraId = activeOption.physicalCameraId,
-            preserveHalSatPipeline = activeOption.preserveHalSatPipeline
+    val activeOption = remember(camera2Rig, lensFacing, selectedLensKey) {
+        camera2Rig.resolveOption(lensFacing, selectedLensKey)
+    }
+
+    val cameraController = remember {
+        DirectCamera2Controller(
+            context = context,
+            onStatusNotice = { msg -> localLensNotice = msg },
+            onLensFallbackToMain = { blockedId, reason ->
+                blockedCameraIds = blockedCameraIds + blockedId
+                selectedLensKey = "1x"
+                localLensNotice = reason
+            }
         )
     }
 
-    val previewView = remember {
-        PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+    val textureView = remember {
+        TextureView(context).apply {
+            isOpaque = true
+            cameraController.attachTextureView(this)
         }
     }
 
-    // Wire rangefinder tap-to-focus & auto-exposure metering (vital for fast f/1.59 sensors)
-    DisposableEffect(previewView, boundCamera) {
-        val cam = boundCamera
-        if (cam != null) {
-            previewView.setOnTouchListener { view, event ->
-                if (event.action == MotionEvent.ACTION_UP) {
-                    focusTapPointPx = Offset(event.x, event.y)
-                    val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
-                    val action = FocusMeteringAction.Builder(
-                        point,
-                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                    )
-                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
-                        .build()
-                    cam.cameraControl.startFocusAndMetering(action)
-                    view.performClick()
-                }
-                true
+    // Bind native Camera2 session & lifecycle observer cleanly
+    LaunchedEffect(activeOption) {
+        val clampedEv = evStops.coerceIn(
+            activeOption.minEvStops.coerceAtMost(-0.5f),
+            activeOption.maxEvStops.coerceAtLeast(0.5f)
+        )
+        if (abs(clampedEv - evStops) > 0.01f) {
+            evStops = clampedEv
+        }
+        if (!activeOption.hasFlash && flashMode != CameraFlashMode.OFF) {
+            flashMode = CameraFlashMode.OFF
+        }
+        cameraController.setEvStops(clampedEv)
+        cameraController.setFlashMode(if (activeOption.hasFlash) flashMode else CameraFlashMode.OFF)
+        cameraController.bindLensOption(activeOption)
+    }
+
+    DisposableEffect(lifecycleOwner, cameraController) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> cameraController.resumeSessionIfReady()
+                Lifecycle.Event.ON_PAUSE -> cameraController.pauseSession()
+                else -> Unit
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            previewView.setOnTouchListener(null)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            cameraController.release()
         }
     }
 
-    val highestResSelector = remember {
-        ResolutionSelector.Builder()
-            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-            .build()
-    }
-
-    val imageCapture = remember(bindSessionKey) {
-        val builder = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setResolutionSelector(highestResSelector)
-        CameraLensRouter.applyCamera2Options(
-            extendableBuilder = builder,
-            option = activeOption,
-            isStillCaptureStream = true
-        )
-        builder.build()
-    }
-
-    // Bind / rebind session ONLY when logicalCameraId, physicalCameraId, or lensFacing changes
-    DisposableEffect(cameraProvider, bindSessionKey, lifecycleOwner) {
-        val provider = cameraProvider
-        if (provider != null) {
-            try {
-                val previewBuilder = Preview.Builder()
-                CameraLensRouter.applyCamera2Options(
-                    extendableBuilder = previewBuilder,
-                    option = activeOption,
-                    isStillCaptureStream = false
+    // Wire rangefinder tap-to-focus & AE metering on TextureView
+    DisposableEffect(textureView, cameraController) {
+        textureView.setOnTouchListener { view, event ->
+            if (event.action == MotionEvent.ACTION_UP) {
+                focusTapPointPx = Offset(event.x, event.y)
+                cameraController.triggerTapToFocus(
+                    tapX = event.x,
+                    tapY = event.y,
+                    viewWidth = view.width,
+                    viewHeight = view.height
                 )
-                val preview = previewBuilder.build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                val selector = CameraLensRouter.buildSelectorForOption(lensFacing, activeOption)
-
-                provider.unbindAll()
-                val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
-                boundCamera = cam
-
-                val liveZs = cam.cameraInfo.zoomState.value
-                val minZ = liveZs?.minZoomRatio ?: 1.0f
-                val maxZ = liveZs?.maxZoomRatio ?: 8.0f
-
-                // If static CameraCharacteristics reported <0.88x logical zoom, yet the live bound session
-                // clamps minZoomRatio >=0.92x, automatically promote 0.6x to standalone/physical sub-camera routing!
-                if (activeOption.topology == LensSwitchTopology.LOGICAL_ZOOM_RATIO &&
-                    activeOption.physicalCameraId == null &&
-                    observedPrimaryMinZoom == null &&
-                    kotlin.math.abs(minZ - (lensRig.options.minOfOrNull { it.targetZoomRatio } ?: 1f)) > 0.25f &&
-                    minZ >= 0.92f
-                ) {
-                    observedPrimaryMinZoom = minZ
-                }
-
-                cam.cameraControl.setZoomRatio(activeOption.targetZoomRatio.coerceIn(minZ, maxZ))
-            } catch (e: Exception) {
-                Log.w("LockedIspCam", "CameraX bind error for ${activeOption.key} (${activeOption.topology})", e)
-                val failedPhysId = activeOption.physicalCameraId
-                if (activeOption.topology == LensSwitchTopology.PHYSICAL_SUB_CAMERA && failedPhysId != null) {
-                    // Graceful fallback if vendor HAL restricts physical sub-camera stream binding
-                    blockedPhysicalIds = blockedPhysicalIds + failedPhysId
-                    selectedLensKey = "1x"
-                    localLensNotice = "HAL sistem membatasi akses langsung sub-sensor fisik 0.6x untuk aplikasi pihak ke-3; dialihkan aman ke lensa utama."
-                }
+                view.performClick()
             }
+            true
         }
-
         onDispose {
-            if (cameraProvider != null) {
-                runCatching { cameraProvider?.unbindAll() }
-            }
+            textureView.setOnTouchListener(null)
         }
     }
 
-    // Instantaneous zoom transition when switching lenses that share the same bound CameraSessionBindKey
-    LaunchedEffect(boundCamera, activeOption.key, activeOption.targetZoomRatio) {
-        val cam = boundCamera ?: return@LaunchedEffect
-        val liveZs = cam.cameraInfo.zoomState.value
-        val minZ = liveZs?.minZoomRatio ?: 1.0f
-        val maxZ = liveZs?.maxZoomRatio ?: 8.0f
-
-        if (activeOption.key == "0.6x" &&
-            activeOption.topology == LensSwitchTopology.LOGICAL_ZOOM_RATIO &&
-            minZ >= 0.92f &&
-            observedPrimaryMinZoom == null
-        ) {
-            // Live ZoomState revealed that logical zoom <1.0x is clamped; trigger re-discovery to standalone/physical UW!
-            observedPrimaryMinZoom = minZ
-            return@LaunchedEffect
-        }
-
-        cam.cameraControl.setZoomRatio(activeOption.targetZoomRatio.coerceIn(minZ, maxZ))
-    }
+    val effectiveCapturing = isCapturing || localCaptureBusy
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
+        // Top Rangefinder HUD Bar: Optical Telemetry + Flash + Aspect Ratio
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
                 color = if (isCalibrationMode) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.clickable { onToggleCalibrationMode() }
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clickable { onToggleCalibrationMode() }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -410,17 +326,71 @@ fun LockedIspCameraScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = if (isCalibrationMode) {
-                            "CALIBRATION • ${activeOption.opticalHudBadge}"
+                            "CALIB • ${activeOption.opticalHudBadge}"
                         } else {
                             "${activeOption.opticalHudBadge} • DNA ${internalSourceDna?.maturityScore ?: 25}%"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (activeOption.hasFlash) {
+                    Surface(
+                        color = if (flashMode != CameraFlashMode.OFF) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 32.dp)
+                            .clickable {
+                                val next = flashMode.next()
+                                flashMode = next
+                                cameraController.setFlashMode(next)
+                            }
+                            .testTag("camera_flash_toggle_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = when (flashMode) {
+                                    CameraFlashMode.OFF -> Icons.Filled.FlashOff
+                                    CameraFlashMode.AUTO -> Icons.Filled.FlashAuto
+                                    CameraFlashMode.ON -> Icons.Filled.FlashOn
+                                },
+                                contentDescription = "Mode Flash ${flashMode.label}",
+                                tint = if (flashMode != CameraFlashMode.OFF) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    Color.White
+                                },
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = flashMode.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (flashMode != CameraFlashMode.OFF) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    Color.White
+                                }
+                            )
+                        }
+                    }
+                }
+
                 CameraAspectMode.entries.forEach { mode ->
                     Surface(
                         color = if (aspectMode == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
@@ -431,13 +401,14 @@ fun LockedIspCameraScreen(
                             text = mode.label.substringBefore(" "),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
                         )
                     }
                 }
             }
         }
 
+        // Main Live Viewfinder Canvas
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -445,7 +416,7 @@ fun LockedIspCameraScreen(
                 .clip(RoundedCornerShape(14.dp))
         ) {
             AndroidView(
-                factory = { previewView },
+                factory = { textureView },
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -527,38 +498,87 @@ fun LockedIspCameraScreen(
                 }
             }
 
-            if (lensRig.options.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.68f))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    lensRig.options.forEach { opt ->
-                        val selected = activeOption.key == opt.key
-                        val tagSuffix = opt.key.replace(".", "_").replace("+", "plus")
-                        Surface(
-                            color = if (selected) MaterialTheme.colorScheme.secondary else Color.Transparent,
-                            shape = CircleShape,
+            // Bottom Viewfinder Stack: EV Compensation Dial + Optical Lens Switcher (0.6x / 1x / 2x)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val minEv = activeOption.minEvStops.coerceIn(-3.0f, -0.5f)
+                val maxEv = activeOption.maxEvStops.coerceIn(0.5f, 3.0f)
+                if (maxEv - minEv >= 0.5f) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth(0.78f)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color.Black.copy(alpha = 0.60f))
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%+.1f EV", evStops),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (abs(evStops) > 0.05f) MaterialTheme.colorScheme.secondary else Color.White,
                             modifier = Modifier
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
-                                .clip(CircleShape)
-                                .clickable { selectedLensKey = opt.key }
-                                .testTag("camera_zoom_$tagSuffix")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                .width(52.dp)
+                                .clickable {
+                                    evStops = 0f
+                                    cameraController.setEvStops(0f)
+                                }
+                        )
+                        Slider(
+                            value = evStops.coerceIn(minEv, maxEv),
+                            onValueChange = { v ->
+                                evStops = v
+                                cameraController.setEvStops(v)
+                            },
+                            valueRange = minEv..maxEv,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.secondary,
+                                activeTrackColor = MaterialTheme.colorScheme.secondary,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(28.dp)
+                                .testTag("camera_ev_slider")
+                        )
+                    }
+                }
+
+                if (activeFacingOptions.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        activeFacingOptions.forEach { opt ->
+                            val selected = activeOption.key == opt.key
+                            val tagSuffix = opt.key.replace(".", "_").replace("+", "plus")
+                            Surface(
+                                color = if (selected) MaterialTheme.colorScheme.secondary else Color.Transparent,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 44.dp)
+                                    .clip(CircleShape)
+                                    .clickable { selectedLensKey = opt.key }
+                                    .testTag("camera_zoom_$tagSuffix")
                             ) {
-                                Text(
-                                    text = opt.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) Color.Black else Color.White
-                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = opt.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selected) Color.Black else Color.White
+                                    )
+                                }
                             }
                         }
                     }
@@ -634,53 +654,18 @@ fun LockedIspCameraScreen(
                 }
 
                 val triggerCaptureAction: () -> Unit = {
-                    if (!isCapturing) {
-                        val captureMeta = CapturedLensMetadata(
-                            subLensCategory = activeOption.subLensCategory,
-                            focal35mm = activeOption.focal35mm,
-                            rawFocalMm = activeOption.rawFocalMm,
-                            fNumber = activeOption.fNumber,
-                            zoomLabel = activeOption.label
-                        )
-                        val captureFacing = lensFacing
-                        imageCapture.takePicture(
-                            ContextCompat.getMainExecutor(context),
-                            object : ImageCapture.OnImageCapturedCallback() {
-                                override fun onCaptureSuccess(image: ImageProxy) {
-                                    try {
-                                        val rawBmp = image.toBitmap()
-                                        val rot = image.imageInfo.rotationDegrees
-                                        val isFront = captureFacing == CameraSelector.LENS_FACING_FRONT
-                                        val oriented = if (rot != 0 || isFront) {
-                                            val m = Matrix().apply {
-                                                if (rot != 0) postRotate(rot.toFloat())
-                                                if (isFront) postScale(-1f, 1f)
-                                            }
-                                            val transformed = Bitmap.createBitmap(
-                                                rawBmp,
-                                                0,
-                                                0,
-                                                rawBmp.width,
-                                                rawBmp.height,
-                                                m,
-                                                true
-                                            )
-                                            if (transformed !== rawBmp) rawBmp.recycle()
-                                            transformed
-                                        } else {
-                                            rawBmp
-                                        }
-                                        onPhotoCaptured(oriented, captureMeta)
-                                    } catch (e: Exception) {
-                                        Log.e("LockedIspCam", "Bitmap capture decode failed", e)
-                                    } finally {
-                                        image.close()
-                                    }
-                                }
-
-                                override fun onError(exception: ImageCaptureException) {
-                                    Log.e("LockedIspCam", "Capture error", exception)
-                                }
+                    if (!effectiveCapturing) {
+                        localCaptureBusy = true
+                        val rotDeg = readSurfaceRotationDegrees(context, textureView)
+                        cameraController.captureStillPhoto(
+                            surfaceRotationDegrees = rotDeg,
+                            onCaptured = { orientedBmp, captureMeta ->
+                                localCaptureBusy = false
+                                onPhotoCaptured(orientedBmp, captureMeta)
+                            },
+                            onCaptureFailed = { errMsg ->
+                                localCaptureBusy = false
+                                localLensNotice = errMsg
                             }
                         )
                     }
@@ -706,11 +691,11 @@ fun LockedIspCameraScreen(
                             if (isCalibrationMode) MaterialTheme.colorScheme.secondary
                             else MaterialTheme.colorScheme.primary
                         )
-                        .clickable(enabled = !isCapturing) { triggerCaptureAction() }
+                        .clickable(enabled = !effectiveCapturing) { triggerCaptureAction() }
                         .testTag("camera_shutter_button"),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (isCapturing) {
+                    if (effectiveCapturing) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(28.dp),
                             color = Color.White,
@@ -722,10 +707,11 @@ fun LockedIspCameraScreen(
                 IconButton(
                     onClick = {
                         selectedLensKey = "1x"
-                        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                            CameraSelector.LENS_FACING_FRONT
+                        evStops = 0f
+                        lensFacing = if (lensFacing == DirectCamera2Math.FACING_BACK) {
+                            DirectCamera2Math.FACING_FRONT
                         } else {
-                            CameraSelector.LENS_FACING_BACK
+                            DirectCamera2Math.FACING_BACK
                         }
                     },
                     modifier = Modifier
@@ -742,5 +728,25 @@ fun LockedIspCameraScreen(
                 }
             }
         }
+    }
+}
+
+private fun readSurfaceRotationDegrees(context: Context, view: TextureView): Int {
+    val rotEnum = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                ?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+    } catch (_: Throwable) {
+        Surface.ROTATION_0
+    }
+    return when (rotEnum) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
     }
 }

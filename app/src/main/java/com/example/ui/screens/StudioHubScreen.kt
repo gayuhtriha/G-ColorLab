@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -83,6 +84,7 @@ import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
 import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
+import com.example.model.ExportJpegQuality
 import com.example.viewmodel.AppTab
 
 @Composable
@@ -95,6 +97,8 @@ fun StudioHubScreen(
     savedEdits: List<SavedEditEntity>,
     vaultMessage: String?,
     aiEndpointConfig: AiEndpointConfigState = AiEndpointConfigState(),
+    exportJpegQuality: ExportJpegQuality = ExportJpegQuality.DEFAULT,
+    onSelectExportJpegQuality: (ExportJpegQuality) -> Unit = {},
     onDismissVaultMessage: () -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onImportPhotosToEditor: (List<Uri>) -> Unit,
@@ -104,6 +108,7 @@ fun StudioHubScreen(
     onSaveAiEndpoints: (String, String, String) -> Result<AiEndpointConfigState> = { _, _, _ ->
         Result.success(AiEndpointConfigState())
     },
+    onSaveAiEndpointsWithKey: ((String, String, String, String) -> Result<AiEndpointConfigState>)? = null,
     onResetAiEndpoints: () -> Unit = {}
 ) {
     val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
@@ -577,7 +582,7 @@ fun StudioHubScreen(
                 item {
                     Column {
                         Text(
-                            text = "Riwayat Hasil Master (JPEG 100%)",
+                            text = "Riwayat Hasil Master (JPEG ${exportJpegQuality.quality}%)",
                             style = MaterialTheme.typography.titleLarge
                         )
                         Spacer(modifier = Modifier.height(10.dp))
@@ -649,7 +654,7 @@ fun StudioHubScreen(
                             }
                         )
                         Text(
-                            text = "${aiEndpointConfig.effectivePrimaryModel} • ${aiEndpointConfig.effectiveFallbackModel}",
+                            text = "JPEG ${exportJpegQuality.shortLabel} • ${aiEndpointConfig.effectivePrimaryModel}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -683,12 +688,19 @@ fun StudioHubScreen(
         if (showAiEndpointDialog) {
             AiEndpointSettingsDialog(
                 config = aiEndpointConfig,
+                exportJpegQuality = exportJpegQuality,
+                onSelectExportJpegQuality = onSelectExportJpegQuality,
                 onDismiss = { showAiEndpointDialog = false },
-                onSave = { primary, fallback, image ->
-                    onSaveAiEndpoints(primary, fallback, image)
+                onSave = { primary, fallback, image, customKey ->
+                    if (onSaveAiEndpointsWithKey != null) {
+                        onSaveAiEndpointsWithKey(primary, fallback, image, customKey)
+                    } else {
+                        onSaveAiEndpoints(primary, fallback, image)
+                    }
                 },
                 onResetToDefault = {
                     onResetAiEndpoints()
+                    onSelectExportJpegQuality(ExportJpegQuality.DEFAULT)
                     showAiEndpointDialog = false
                 }
             )
@@ -699,8 +711,10 @@ fun StudioHubScreen(
 @Composable
 private fun AiEndpointSettingsDialog(
     config: AiEndpointConfigState,
+    exportJpegQuality: ExportJpegQuality,
+    onSelectExportJpegQuality: (ExportJpegQuality) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (String, String, String) -> Result<AiEndpointConfigState>,
+    onSave: (String, String, String, String) -> Result<AiEndpointConfigState>,
     onResetToDefault: () -> Unit
 ) {
     var primaryModelText by rememberSaveable(config.effectivePrimaryModel) {
@@ -711,6 +725,9 @@ private fun AiEndpointSettingsDialog(
     }
     var imageModelText by rememberSaveable(config.effectiveImageModel) {
         mutableStateOf(config.effectiveImageModel)
+    }
+    var customApiKeyText by rememberSaveable(config.userCustomApiKey) {
+        mutableStateOf(config.userCustomApiKey)
     }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -757,6 +774,26 @@ private fun AiEndpointSettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Text(
+                    text = "Kualitas Kompresi Ekspor JPEG",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(ExportJpegQuality.entries, key = { it.name }) { opt ->
+                        FilterChip(
+                            selected = exportJpegQuality == opt,
+                            onClick = { onSelectExportJpegQuality(opt) },
+                            label = { Text(opt.settingsLabel, style = MaterialTheme.typography.labelMedium) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("hub_jpeg_quality_chip_${opt.quality}")
+                        )
+                    }
+                }
+
                 Text(
                     text = stringResource(R.string.ai_endpoint_settings_subtitle),
                     style = MaterialTheme.typography.bodySmall,
@@ -814,6 +851,24 @@ private fun AiEndpointSettingsDialog(
                         .testTag("ai_endpoint_image_input")
                 )
 
+                OutlinedTextField(
+                    value = customApiKeyText,
+                    onValueChange = {
+                        customApiKeyText = it
+                        validationError = null
+                    },
+                    label = { Text(stringResource(R.string.ai_endpoint_label_custom_key)) },
+                    placeholder = { Text("Opsional • Disimpan privat lokal") },
+                    supportingText = {
+                        Text(stringResource(R.string.ai_endpoint_hint_custom_key))
+                    },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_endpoint_custom_api_key_input")
+                )
+
                 if (!validationError.isNullOrBlank()) {
                     Text(
                         text = validationError.orEmpty(),
@@ -836,12 +891,12 @@ private fun AiEndpointSettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val result = onSave(primaryModelText, fallbackModelText, imageModelText)
+                    val result = onSave(primaryModelText, fallbackModelText, imageModelText, customApiKeyText)
                     result.fold(
                         onSuccess = { onDismiss() },
                         onFailure = { err ->
                             validationError = err.localizedMessage
-                                ?: "Format nama model tidak valid ([a-zA-Z0-9._-], 3–64 karakter)."
+                                ?: "Format konfigurasi endpoint tidak valid."
                         }
                     )
                 },

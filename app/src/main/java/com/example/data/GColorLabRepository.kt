@@ -594,15 +594,143 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         val effectiveLambda: Float
     )
 
+    enum class SourceSampleVerdict {
+        ACCEPTED,
+        REJECTED_GCOLORLAB_GRADED,
+        REJECTED_MISSING_CAMERA_EXIF
+    }
+
     companion object {
         const val MAX_VAULT_CHARS = 2 * 1024 * 1024
         const val MAX_VAULT_ARRAY_ITEMS = 200
         const val DEFAULT_REGULARIZATION_LAMBDA = 0.38f
+        const val FULL_EMPIRICAL_SOURCE_SAMPLE_THRESHOLD = 8
 
         private const val ANCHOR_TARGET_MEAN_L = 0.50f
         private const val ANCHOR_TARGET_STD_L = 0.23f
         private const val ANCHOR_TARGET_MEAN_A = 0.008f
         private const val ANCHOR_TARGET_MEAN_B = 0.016f
+
+        /**
+         * Anti-Contamination Gate for Source Sensor DNA Lab:
+         * 1. Rejects already-graded G-ColorLab master exports (`Software` containing `"G-ColorLab"` unless
+         *    evaluating an authentic raw Locked-ISP capture when `allowInternalCapture = true`).
+         * 2. Rejects screenshots, memes, and chat-recompressed images lacking both raw `Make`/`Model`
+         *    AND `ExposureTime` camera telemetry.
+         */
+        fun validateSourceCalibrationSample(
+            exif: ExifInspectionResult,
+            allowInternalCapture: Boolean = false
+        ): SourceSampleVerdict {
+            val isGradedMasterSoftware = exif.software.contains("G-ColorLab", ignoreCase = true)
+            if (isGradedMasterSoftware && !(allowInternalCapture && exif.isInternalLockedPipeline)) {
+                return SourceSampleVerdict.REJECTED_GCOLORLAB_GRADED
+            }
+            if (!allowInternalCapture && exif.isInternalLockedPipeline) {
+                return SourceSampleVerdict.REJECTED_GCOLORLAB_GRADED
+            }
+            val hasCameraIdentity = exif.hasRawCameraMakeOrModel &&
+                (exif.make.isNotBlank() || exif.model.isNotBlank())
+            val hasExposureTelemetry = exif.rawExposureTimeSec.isNotBlank()
+            if (!hasCameraIdentity && !hasExposureTelemetry) {
+                return SourceSampleVerdict.REJECTED_MISSING_CAMERA_EXIF
+            }
+            return SourceSampleVerdict.ACCEPTED
+        }
+
+        /**
+         * Smooth Small-Sample Confidence Ramp (`1..7` real samples -> `1.0f` at `>= 8` samples):
+         * - `sampleCount <= 0`: `1.0f` (untouched factory prior baseline stays intact)
+         * - `sampleCount in 1..7`: `sampleCount / 8f` (`0.125f .. 0.875f`) damping single-scene outlier bias
+         * - `sampleCount >= 8`: `1.0f` (`100%` pure empirical neutralization)
+         */
+        fun computeSourceEmpiricalConfidence(sampleCount: Int): Float {
+            if (sampleCount <= 0) return 1.0f
+            if (sampleCount >= FULL_EMPIRICAL_SOURCE_SAMPLE_THRESHOLD) return 1.0f
+            return (sampleCount.toFloat() / FULL_EMPIRICAL_SOURCE_SAMPLE_THRESHOLD.toFloat())
+                .coerceIn(0.125f, 0.875f)
+        }
+
+        /**
+         * Nondestructively scales a `1..7` sample `SourceSensorDnaEntity` from a neutral ISP anchor
+         * by [computeSourceEmpiricalConfidence], reaching 100% un-damped empirical fidelity at `>= 8` samples
+         * while keeping stored Room statistics pure for cumulative Bayesian updates.
+         */
+        fun applySmallSampleConfidenceRamp(source: SourceSensorDnaEntity): SourceSensorDnaEntity {
+            val w = computeSourceEmpiricalConfidence(source.sampleCount)
+            if (w >= 0.999f) return source
+
+            val invW = 1f - w
+            val rawChroma = parseSpectralCsv12(source.chromaBiasCsv, 1.0f)
+            val rawHue = parseSpectralCsv12(source.hueBiasCsv, 0.0f)
+            val dampedChroma = FloatArray(SPECTRAL_BAND_COUNT) { i -> 1.0f * invW + rawChroma[i] * w }
+            val dampedHue = FloatArray(SPECTRAL_BAND_COUNT) { i -> rawHue[i] * w }
+
+            val dampedLensJson = try {
+                val root = JSONObject(source.lensOffsetsJson)
+                val out = JSONObject()
+                SubLensCategory.entries.forEach { cat ->
+                    val o = root.optJSONObject(cat.name)
+                    val wbT = clampVaultFloat(o?.optDouble("wbTemp", 0.0) ?: 0.0, 0f, -0.25f, 0.25f) * w
+                    val wbG = clampVaultFloat(o?.optDouble("wbTint", 0.0) ?: 0.0, 0f, -0.25f, 0.25f) * w
+                    val cScaleRaw = clampVaultFloat(o?.optDouble("chromaScale", 1.0) ?: 1.0, 1f, 0.75f, 1.35f)
+                    val cScale = 1.0f * invW + cScaleRaw * w
+                    val cnt = (o?.optInt("count", 0) ?: 0).coerceAtLeast(0)
+                    out.put(
+                        cat.name,
+                        JSONObject()
+                            .put("wbTemp", wbT.toDouble())
+                            .put("wbTint", wbG.toDouble())
+                            .put("chromaScale", cScale.toDouble())
+                            .put("count", cnt)
+                    )
+                }
+                out.toString()
+            } catch (_: Exception) {
+                source.lensOffsetsJson
+            }
+
+            val dampedLightJson = try {
+                val root = JSONObject(source.lightingBucketsJson)
+                val out = JSONObject()
+                LightingBucket.entries.forEach { lb ->
+                    val o = root.optJSONObject(lb.name)
+                    val wbA = clampVaultFloat(o?.optDouble("wbAdjust", 0.0) ?: 0.0, 0f, -0.25f, 0.25f) * w
+                    val shdC = clampVaultFloat(o?.optDouble("shadowComp", 0.0) ?: 0.0, 0f, -0.25f, 0.25f) * w
+                    val cnt = (o?.optInt("count", 0) ?: 0).coerceAtLeast(0)
+                    out.put(
+                        lb.name,
+                        JSONObject()
+                            .put("count", cnt)
+                            .put("wbAdjust", wbA.toDouble())
+                            .put("shadowComp", shdC.toDouble())
+                    )
+                }
+                out.toString()
+            } catch (_: Exception) {
+                source.lightingBucketsJson
+            }
+
+            val resolvedSkinCenter = OklabAndStatsAnalyzer.resolveSkinHueCenter(source.skinHueCenterDeg)
+            return source.copy(
+                wbTempBias = source.wbTempBias * w,
+                wbTintBias = source.wbTintBias * w,
+                hdrShadowLiftBias = 0.08f * invW + source.hdrShadowLiftBias * w,
+                hdrHighlightCompBias = 0.08f * invW + source.hdrHighlightCompBias * w,
+                digitalOversharpenIndex = 0.25f * invW + source.digitalOversharpenIndex * w,
+                denoisingPlasticityIndex = 0.20f * invW + source.denoisingPlasticityIndex * w,
+                chromaBiasCsv = formatCsvFloats(dampedChroma),
+                hueBiasCsv = formatCsvFloats(dampedHue),
+                lensOffsetsJson = dampedLensJson,
+                lightingBucketsJson = dampedLightJson,
+                skinHueCenterDeg = OklabAndStatsAnalyzer.DEFAULT_SKIN_HUE_DEG * invW + resolvedSkinCenter * w,
+                skinChromaScale = 1.0f * invW + source.skinChromaScale * w,
+                haloOvershootIndex = 0.20f * invW + source.haloOvershootIndex * w,
+                microVarianceDeficit = 0.15f * invW + source.microVarianceDeficit * w,
+                skinBiasDeltaL = source.skinBiasDeltaL * w,
+                skinBiasDeltaChroma = source.skinBiasDeltaChroma * w
+            )
+        }
 
         private data class LensEntryState(
             val wbTemp: Float,

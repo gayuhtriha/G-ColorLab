@@ -97,6 +97,71 @@ data class ResolvedOpticalParams(
  */
 object SixStageOpticalEngine {
 
+    const val CPU_MAX_TILE_SIDE_PX = 512
+    const val MIN_HALO_TILE_OVERLAP_PX = 64
+
+    data class TileWindowSpec(
+        val coreX0: Int,
+        val coreY0: Int,
+        val coreW: Int,
+        val coreH: Int,
+        val padX0: Int,
+        val padY0: Int,
+        val tileW: Int,
+        val tileH: Int
+    ) {
+        val cropOffsetX: Int get() = coreX0 - padX0
+        val cropOffsetY: Int get() = coreY0 - padY0
+    }
+
+    /**
+     * Pure JVM-testable tile window planner enforcing:
+     * - Strictly `<= maxTileSide` (`512px` default on CPU) on every padded tile (`tileW <= maxTileSide`, `tileH <= maxTileSide`),
+     * - Minimum `64px` spatial overlap padding (`MIN_HALO_TILE_OVERLAP_PX`) clamped safely to `[0..fullW, 0..fullH]`,
+     * - Exact `cropOffsetX = coreX0 - padX0` and `cropOffsetY = coreY0 - padY0` core-box reconstruction with zero shift.
+     */
+    fun computeTileSpecs(
+        fullW: Int,
+        fullH: Int,
+        maxTileSide: Int = CPU_MAX_TILE_SIDE_PX,
+        overlapPx: Int = MIN_HALO_TILE_OVERLAP_PX
+    ): List<TileWindowSpec> {
+        val safeW = fullW.coerceAtLeast(1)
+        val safeH = fullH.coerceAtLeast(1)
+        val safeMaxSide = maxTileSide.coerceAtLeast(256)
+        val safeOverlap = max(MIN_HALO_TILE_OVERLAP_PX, overlapPx).coerceAtMost(160)
+        val coreStep = max(160, safeMaxSide - 2 * safeOverlap)
+
+        val specs = mutableListOf<TileWindowSpec>()
+        var cy = 0
+        while (cy < safeH) {
+            val cy1 = min(safeH, cy + coreStep)
+            val py0 = max(0, cy - safeOverlap)
+            val py1 = min(safeH, cy1 + safeOverlap)
+            var cx = 0
+            while (cx < safeW) {
+                val cx1 = min(safeW, cx + coreStep)
+                val px0 = max(0, cx - safeOverlap)
+                val px1 = min(safeW, cx1 + safeOverlap)
+                specs.add(
+                    TileWindowSpec(
+                        coreX0 = cx,
+                        coreY0 = cy,
+                        coreW = cx1 - cx,
+                        coreH = cy1 - cy,
+                        padX0 = px0,
+                        padY0 = py0,
+                        tileW = px1 - px0,
+                        tileH = py1 - py0
+                    )
+                )
+                cx = cx1
+            }
+            cy = cy1
+        }
+        return specs
+    }
+
     private val cpuTilePool by lazy {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         Executors.newFixedThreadPool(threads)
@@ -166,6 +231,8 @@ object SixStageOpticalEngine {
         capabilities: DeviceCapabilities?,
         preferGpu: Boolean
     ): ResolvedOpticalParams {
+        val effSource = GColorLabRepository.applySmallSampleConfidenceRamp(sourceDna)
+
         val effStrength = (sliders.intensity + (taste?.preferredIntensityDelta ?: 0f)).coerceIn(0f, 1.35f)
         val effPop = (sliders.opticalPopDeDigitalize + (taste?.preferredPopDelta ?: 0f)).coerceIn(0f, 1f)
         val effSkinLock = (if (taste != null) (sliders.skinToneLock * 0.6f + taste.preferredSkinLock * 0.4f) else sliders.skinToneLock)
@@ -183,7 +250,7 @@ object SixStageOpticalEngine {
         var lensWbTint = 0f
         var lensChromaScale = 1f
         try {
-            val lensRoot = JSONObject(sourceDna.lensOffsetsJson)
+            val lensRoot = JSONObject(effSource.lensOffsetsJson)
             val lo = lensRoot.optJSONObject(subLens.name)
                 ?: (if (subLens == SubLensCategory.OPTICAL_TELEPHOTO || subLens == SubLensCategory.INSENSOR_CROP_2X) {
                     lensRoot.optJSONObject("TELEPHOTO")
@@ -198,14 +265,14 @@ object SixStageOpticalEngine {
         var lightWbAdj = 0f
         var lightShdAdj = 0f
         try {
-            JSONObject(sourceDna.lightingBucketsJson).optJSONObject(lightBucket.name)?.let { lb ->
+            JSONObject(effSource.lightingBucketsJson).optJSONObject(lightBucket.name)?.let { lb ->
                 lightWbAdj = GColorLabRepository.clampVaultFloat(lb.optDouble("wbAdjust", 0.0), 0f, -0.25f, 0.25f)
                 lightShdAdj = GColorLabRepository.clampVaultFloat(lb.optDouble("shadowComp", 0.0), 0f, -0.25f, 0.25f)
             }
         } catch (_: Exception) {}
 
-        val srcChromaBias12 = GColorLabRepository.parseSpectralCsv12(sourceDna.chromaBiasCsv, 1.0f)
-        val srcHueBias12 = GColorLabRepository.parseSpectralCsv12(sourceDna.hueBiasCsv, 0.0f)
+        val srcChromaBias12 = GColorLabRepository.parseSpectralCsv12(effSource.chromaBiasCsv, 1.0f)
+        val srcHueBias12 = GColorLabRepository.parseSpectralCsv12(effSource.hueBiasCsv, 0.0f)
 
         val tgtShadowHsl12 = CuratedCameraProfiles.decodeBandHsl(targetDna.shadowHslJson).normalized12()
         val tgtMidHsl12 = CuratedCameraProfiles.decodeBandHsl(targetDna.midtoneHslJson).normalized12()
@@ -213,8 +280,8 @@ object SixStageOpticalEngine {
         val textureType = runCatching { SensorTextureType.valueOf(targetDna.microTextureType) }
             .getOrDefault(SensorTextureType.LEICA_FINE_CMOS)
 
-        val totalWbTempNeutralize = -(sourceDna.wbTempBias + lensWbTemp + lightWbAdj * 0.5f) * min(1f, effStrength)
-        val totalWbTintNeutralize = -(sourceDna.wbTintBias + lensWbTint) * min(1f, effStrength)
+        val totalWbTempNeutralize = -(effSource.wbTempBias + lensWbTemp + lightWbAdj * 0.5f) * min(1f, effStrength)
+        val totalWbTintNeutralize = -(effSource.wbTintBias + lensWbTint) * min(1f, effStrength)
         val userWarmthShift = effWarmth * 0.14f
 
         val rGain = (1f + (totalWbTempNeutralize + userWarmthShift) * 0.55f + totalWbTintNeutralize * 0.25f).coerceIn(0.65f, 1.45f)
@@ -230,7 +297,7 @@ object SixStageOpticalEngine {
 
         val tier = capabilities?.computeTier ?: ComputeTier.BALANCED_MID
         val requiredConvMargin = max(rMed + rFine + 2, rHalation + 2)
-        val effectiveOverlap = max(tier.tileOverlapPx, requiredConvMargin).coerceAtMost(160)
+        val effectiveOverlap = max(MIN_HALO_TILE_OVERLAP_PX, max(tier.tileOverlapPx, requiredConvMargin)).coerceAtMost(160)
 
         // Low-MP Ultra-Wide safeguard: prevent over-softening 8MP-10MP ultra-wide sensors
         // and moderate synthetic Cos⁴ vignette since rectilinear 14-18mm lenses carry natural edge falloff
@@ -238,14 +305,14 @@ object SixStageOpticalEngine {
         val uwAttenuationScale = if (subLens == SubLensCategory.ULTRA_WIDE && sourceMp <= 10.2f) 0.45f else 1.0f
         val uwVignetteScale = if (subLens == SubLensCategory.ULTRA_WIDE) 0.78f else 1.0f
 
-        val hfAttenuation = (sourceDna.digitalOversharpenIndex * targetDna.hfEdgeSoftening * effPop *
+        val hfAttenuation = (effSource.digitalOversharpenIndex * targetDna.hfEdgeSoftening * effPop *
             min(1f, effStrength) * uwAttenuationScale).coerceIn(0f, 0.85f)
         val mfBoost = (targetDna.midFreqPopBoost * effPop * 0.62f * effStrength).coerceIn(0f, 0.85f)
-        val hdrDeFlatten = ((sourceDna.hdrShadowLiftBias + lightShdAdj * 0.3f) * 0.55f * min(1f, effStrength)).coerceIn(0f, 0.28f)
+        val hdrDeFlatten = ((effSource.hdrShadowLiftBias + lightShdAdj * 0.3f) * 0.55f * min(1f, effStrength)).coerceIn(0f, 0.28f)
 
         val cos4Strength = (effFalloff * 0.72f * uwVignetteScale * min(1.1f, effStrength)).coerceIn(0f, 0.75f)
         val halStrength = (effHalation * 0.58f * min(1.1f, effStrength)).coerceIn(0f, 0.65f)
-        val antiPlasticFactor = (sourceDna.denoisingPlasticityIndex * 0.28f + sourceDna.microVarianceDeficit * 0.36f)
+        val antiPlasticFactor = (effSource.denoisingPlasticityIndex * 0.28f + effSource.microVarianceDeficit * 0.36f)
             .coerceIn(0f, 0.65f)
 
         return ResolvedOpticalParams(
@@ -271,16 +338,16 @@ object SixStageOpticalEngine {
             gGain = gGain,
             bGain = bGain,
             hfAttenuation = hfAttenuation,
-            haloOvershootSeverity = sourceDna.haloOvershootIndex.coerceIn(0f, 1f),
+            haloOvershootSeverity = effSource.haloOvershootIndex.coerceIn(0f, 1f),
             mfBoost = mfBoost,
             hdrDeFlatten = hdrDeFlatten,
             cos4Strength = cos4Strength,
             radialCropScale = subLens.radialVignetteCropScale,
             halStrength = halStrength,
-            skinHueCenterDeg = OklabAndStatsAnalyzer.resolveSkinHueCenter(sourceDna.skinHueCenterDeg),
-            srcSkinChromaInv = 1f / sourceDna.skinChromaScale.coerceIn(0.80f, 1.25f),
-            skinBiasDeltaL = sourceDna.skinBiasDeltaL.coerceIn(-0.12f, 0.12f),
-            skinBiasDeltaChroma = sourceDna.skinBiasDeltaChroma.coerceIn(-0.05f, 0.05f),
+            skinHueCenterDeg = OklabAndStatsAnalyzer.resolveSkinHueCenter(effSource.skinHueCenterDeg),
+            srcSkinChromaInv = 1f / effSource.skinChromaScale.coerceIn(0.80f, 1.25f),
+            skinBiasDeltaL = effSource.skinBiasDeltaL.coerceIn(-0.12f, 0.12f),
+            skinBiasDeltaChroma = effSource.skinBiasDeltaChroma.coerceIn(-0.05f, 0.05f),
             lensChromaScale = lensChromaScale,
             antiPlasticShadowFactor = antiPlasticFactor,
             grainCoordStep = (1f / diagScale).coerceIn(0.28f, 3.5f),
@@ -312,8 +379,6 @@ object SixStageOpticalEngine {
         val fullW = params.fullW
         val fullH = params.fullH
         val overlap = params.effectiveOverlapPx
-        val maxTileSide = params.computeTier.tileSizePx
-        val coreStep = max(256, maxTileSide - 2 * overlap)
 
         val outBitmap = createCompatibleOutputBitmap(
             width = fullW,
@@ -321,47 +386,18 @@ object SixStageOpticalEngine {
             preferDisplayP3 = params.supportsWideGamutP3
         )
         val hasUltraHdr = UltraHdrGainmapHelper.hasUltraHdrGainmap(input)
-
-        data class TileJobSpec(
-            val coreX0: Int,
-            val coreY0: Int,
-            val coreW: Int,
-            val coreH: Int,
-            val padX0: Int,
-            val padY0: Int,
-            val tileW: Int,
-            val tileH: Int
+        val specs = computeTileSpecs(
+            fullW = fullW,
+            fullH = fullH,
+            maxTileSide = CPU_MAX_TILE_SIDE_PX,
+            overlapPx = overlap
         )
 
-        val specs = mutableListOf<TileJobSpec>()
-        var cy = 0
-        while (cy < fullH) {
-            val cy1 = min(fullH, cy + coreStep)
-            val py0 = max(0, cy - overlap)
-            val py1 = min(fullH, cy1 + overlap)
-            var cx = 0
-            while (cx < fullW) {
-                val cx1 = min(fullW, cx + coreStep)
-                val px0 = max(0, cx - overlap)
-                val px1 = min(fullW, cx1 + overlap)
-                specs.add(
-                    TileJobSpec(
-                        coreX0 = cx,
-                        coreY0 = cy,
-                        coreW = cx1 - cx,
-                        coreH = cy1 - cy,
-                        padX0 = px0,
-                        padY0 = py0,
-                        tileW = px1 - px0,
-                        tileH = py1 - py0
-                    )
-                )
-                cx = cx1
-            }
-            cy = cy1
-        }
-
         if (specs.size == 1) {
+            if (Thread.currentThread().isInterrupted) {
+                if (!outBitmap.isRecycled) outBitmap.recycle()
+                throw kotlinx.coroutines.CancellationException("Optical single-tile CPU render cancelled")
+            }
             val s = specs[0]
             val coreOut = processSingleCpuTile(input, params, hasUltraHdr, s.coreX0, s.coreY0, s.coreW, s.coreH, s.padX0, s.padY0, s.tileW, s.tileH)
             outBitmap.setPixels(coreOut, 0, s.coreW, s.coreX0, s.coreY0, s.coreW, s.coreH)
@@ -369,29 +405,41 @@ object SixStageOpticalEngine {
         }
 
         // Process tiles in bounded batches of 4 to cap peak heap usage while saturating CPU cores
-        specs.chunked(4).forEach { batch ->
-            val tasks = batch.map { s ->
-                Callable {
-                    s to processSingleCpuTile(
-                        input = input,
-                        p = params,
-                        hasUltraHdr = hasUltraHdr,
-                        coreX0 = s.coreX0,
-                        coreY0 = s.coreY0,
-                        coreW = s.coreW,
-                        coreH = s.coreH,
-                        padX0 = s.padX0,
-                        padY0 = s.padY0,
-                        tileW = s.tileW,
-                        tileH = s.tileH
-                    )
+        try {
+            specs.chunked(4).forEach { batch ->
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("Optical CPU tile batch interrupted")
+                }
+                val tasks = batch.map { s ->
+                    Callable {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedException("Optical CPU tile worker interrupted")
+                        }
+                        s to processSingleCpuTile(
+                            input = input,
+                            p = params,
+                            hasUltraHdr = hasUltraHdr,
+                            coreX0 = s.coreX0,
+                            coreY0 = s.coreY0,
+                            coreW = s.coreW,
+                            coreH = s.coreH,
+                            padX0 = s.padX0,
+                            padY0 = s.padY0,
+                            tileW = s.tileW,
+                            tileH = s.tileH
+                        )
+                    }
+                }
+                val results = cpuTilePool.invokeAll(tasks)
+                for (future in results) {
+                    val (s, corePixels) = future.get()
+                    outBitmap.setPixels(corePixels, 0, s.coreW, s.coreX0, s.coreY0, s.coreW, s.coreH)
                 }
             }
-            val results = cpuTilePool.invokeAll(tasks)
-            for (future in results) {
-                val (s, corePixels) = future.get()
-                outBitmap.setPixels(corePixels, 0, s.coreW, s.coreX0, s.coreY0, s.coreW, s.coreH)
-            }
+        } catch (ie: InterruptedException) {
+            if (!outBitmap.isRecycled) outBitmap.recycle()
+            Thread.currentThread().interrupt()
+            throw kotlinx.coroutines.CancellationException("Optical CPU tiled render cancelled", ie)
         }
 
         return outBitmap
@@ -524,6 +572,9 @@ object SixStageOpticalEngine {
         val coreOut = IntArray(coreW * coreH)
 
         for (cy in 0 until coreH) {
+            if ((cy and 63) == 0 && Thread.currentThread().isInterrupted) {
+                throw kotlinx.coroutines.CancellationException("Optical CPU kernel cancelled at row $cy")
+            }
             val ty = cropOffsetY + cy
             val globalY = coreY0 + cy
             val dy = globalY - halfFullH
@@ -814,7 +865,14 @@ object SixStageOpticalEngine {
         val x0 = ((src.width - cropW) / 2).coerceAtLeast(0)
         val y0 = ((src.height - cropH) / 2).coerceAtLeast(0)
         val cropped = Bitmap.createBitmap(src, x0, y0, cropW, cropH)
-        UltraHdrGainmapHelper.preserveGainmapOnTransform(src, cropped, android.graphics.Matrix())
+        UltraHdrGainmapHelper.preserveGainmapOnCrop(
+            source = src,
+            cropped = cropped,
+            cropLeft = x0,
+            cropTop = y0,
+            cropWidth = cropW,
+            cropHeight = cropH
+        )
         return cropped
     }
 

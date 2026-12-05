@@ -20,6 +20,8 @@
     <string name="ai_endpoint_label_primary">Model Distilasi Utama</string>
     <string name="ai_endpoint_label_fallback">Model Failover Cepat</string>
     <string name="ai_endpoint_label_image">Model Sintesis Gambar</string>
+    <string name="ai_endpoint_label_custom_key">Custom Gemini API Key (Opsional)</string>
+    <string name="ai_endpoint_hint_custom_key">Kosongkan untuk jalur utama Firebase AI Logic; isi hanya untuk fallback APK sideload mandiri.</string>
     <string name="ai_endpoint_action_save">Simpan</string>
     <string name="ai_endpoint_action_reset">Reset ke Default</string>
     <string name="ai_endpoint_action_cancel">Batal</string>

@@ -30,10 +30,35 @@ import kotlin.math.roundToInt
 object ExifAndVaultManager {
 
     /**
+     * Deletes temporary files inside `context.cacheDir` older than [maxAgeMs] (default 24 hours)
+     * so leftover interrupted export/capture cache files never accumulate over years of usage.
+     */
+    fun cleanStaleCacheFiles(
+        context: Context,
+        maxAgeMs: Long = 24L * 60L * 60L * 1000L
+    ): Int {
+        return try {
+            val dir = context.cacheDir ?: return 0
+            val now = System.currentTimeMillis()
+            var deletedCount = 0
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && (now - f.lastModified()) > maxAgeMs) {
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        deletedCount++
+                    }
+                }
+            }
+            deletedCount
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    /**
      * Universal Cross-Vendor Sub-Lens Router (Zero OEM/Model Hardcoding):
      * Distinguishes ULTRA_WIDE, MAIN_WIDE, INSENSOR_CROP_2X, and OPTICAL_TELEPHOTO
      * purely from physical focal length (mm), 35mm-equivalent focal length, f-number aperture,
-     * pixel dimensions, and optional main-sensor baseline comparison.
+     * digital zoom ratio, pixel dimensions, and optional main-sensor baseline comparison.
      */
     fun classifySubLens(
         focal35mm: Int,
@@ -42,11 +67,19 @@ object ExifAndVaultManager {
         imageWidthPx: Int = 0,
         imageHeightPx: Int = 0,
         mainBaselineFocalMm: Float? = null,
-        mainBaselineFNumber: Float? = null
+        mainBaselineFNumber: Float? = null,
+        digitalZoomRatio: Float = 1.0f
     ): SubLensCategory {
         // 1. Ultra-Wide: 35mm equiv <= 20mm or very short physical focal length (< 2.85mm)
         if (focal35mm in 1..20 || (focal35mm <= 0 && rawFocalMm in 0.5f..2.85f)) {
             return SubLensCategory.ULTRA_WIDE
+        }
+
+        // 1b. Explicit >= 1.75x Digital/In-Sensor Zoom Ratio on Main Wide sensor -> INSENSOR_CROP_2X!
+        if (digitalZoomRatio >= 1.75f &&
+            (focal35mm in 21..65 || (focal35mm <= 0 && (rawFocalMm <= 0f || rawFocalMm in 2.86f..8.6f)))
+        ) {
+            return SubLensCategory.INSENSOR_CROP_2X
         }
 
         // 2. Main Wide (1x): 35mm equiv 21-41mm (or standard physical focal length when 35mm tag missing)
@@ -96,15 +129,33 @@ object ExifAndVaultManager {
         return SubLensCategory.OPTICAL_TELEPHOTO
     }
 
+    private fun parseRationalOrFloatAttribute(raw: String?): Float? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        trimmed.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }?.let { return it }
+        val slash = trimmed.indexOf('/')
+        if (slash > 0 && slash < trimmed.length - 1) {
+            val num = trimmed.substring(0, slash).trim().toFloatOrNull()
+            val den = trimmed.substring(slash + 1).trim().toFloatOrNull()
+            if (num != null && den != null && den > 0f) {
+                val v = num / den
+                if (v.isFinite() && v > 0f) return v
+            }
+        }
+        return null
+    }
+
     fun inspectUri(context: Context, uri: Uri, forceInternalPipeline: Boolean = false): ExifInspectionResult {
         var make = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         var model = Build.MODEL
+        var hasRawMakeOrModel = false
         var software = ""
         var userComment = ""
         var dateTimeOrig = ""
         var rawExpStr = ""
         var focal35 = 26
         var rawFocalMm = 0f
+        var digitalZoomRatio = 1.0f
         var fNum = 1.8f
         var iso = 100
         var expTime = "1/125s"
@@ -114,8 +165,14 @@ object ExifAndVaultManager {
         try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val exif = ExifInterface(stream)
-                exif.getAttribute(ExifInterface.TAG_MAKE)?.takeIf { it.isNotBlank() }?.let { make = it.trim() }
-                exif.getAttribute(ExifInterface.TAG_MODEL)?.takeIf { it.isNotBlank() }?.let { model = it.trim() }
+                exif.getAttribute(ExifInterface.TAG_MAKE)?.takeIf { it.isNotBlank() }?.let {
+                    make = it.trim()
+                    hasRawMakeOrModel = true
+                }
+                exif.getAttribute(ExifInterface.TAG_MODEL)?.takeIf { it.isNotBlank() }?.let {
+                    model = it.trim()
+                    hasRawMakeOrModel = true
+                }
                 exif.getAttribute(ExifInterface.TAG_SOFTWARE)?.let { software = it.trim() }
                 exif.getAttribute(ExifInterface.TAG_USER_COMMENT)?.let { userComment = it.trim() }
                 exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.let { dateTimeOrig = it.trim() }
@@ -125,15 +182,22 @@ object ExifAndVaultManager {
                     rawFocalMm = rawFocalDouble.toFloat()
                 }
 
+                parseRationalOrFloatAttribute(exif.getAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO))?.let { dz ->
+                    digitalZoomRatio = dz.coerceIn(1.0f, 20.0f)
+                }
+
                 val f35Attr = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
                 if (f35Attr > 0) {
                     focal35 = f35Attr
                 } else if (rawFocalMm > 0f) {
                     focal35 = when {
                         rawFocalMm < 2.85f -> 15
-                        rawFocalMm < 8.4f -> 25
+                        rawFocalMm < 8.4f -> 26
                         else -> 65
                     }
+                }
+                if (digitalZoomRatio >= 1.75f && focal35 in 21..35) {
+                    focal35 = (focal35 * digitalZoomRatio).roundToInt().coerceIn(45, 62)
                 }
 
                 exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toFloatOrNull()?.let { fNum = it }
@@ -188,7 +252,8 @@ object ExifAndVaultManager {
             rawFocalMm = rawFocalMm,
             fNumber = fNum,
             imageWidthPx = imgW,
-            imageHeightPx = imgH
+            imageHeightPx = imgH,
+            digitalZoomRatio = digitalZoomRatio
         )
 
         val lighting = when {
@@ -215,7 +280,13 @@ object ExifAndVaultManager {
             rawExposureTimeSec = rawExpStr,
             dateTimeOriginal = dateTimeOrig,
             imageWidthPx = imgW,
-            imageHeightPx = imgH
+            imageHeightPx = imgH,
+            hasRawCameraMakeOrModel = hasRawMakeOrModel || forceInternalPipeline,
+            digitalZoomRatio = if (subLens == SubLensCategory.INSENSOR_CROP_2X && digitalZoomRatio < 1.75f) {
+                2.0f
+            } else {
+                digitalZoomRatio
+            }
         )
     }
 
@@ -294,9 +365,9 @@ object ExifAndVaultManager {
     }
 
     /**
-     * Saves 100% quality Master JPEG to MediaStore Pictures/G-ColorLab, preserving essential
-     * photographic EXIF metadata and Display P3 ICC color profile (when supported on API 26+)
-     * with zero broad storage permissions.
+     * Saves Visual-Lossless Master JPEG (default 92% quality, ~2.4-3.2 MB with identical grain/acutance,
+     * configurable across 85% / 92% / 98%) to MediaStore Pictures/G-ColorLab, preserving photographic
+     * EXIF metadata and Display P3 ICC color profile (API 26+) with zero broad storage permissions.
      */
     fun saveMasterJpegToGallery(
         context: Context,
@@ -304,7 +375,8 @@ object ExifAndVaultManager {
         targetProfileName: String,
         exifInfo: ExifInspectionResult?,
         isInternalCapture: Boolean,
-        preferWideGamutP3: Boolean = false
+        preferWideGamutP3: Boolean = false,
+        jpegQuality: Int = com.example.model.ExportJpegQuality.IDEAL_92.quality
     ): Uri? {
         return try {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -323,8 +395,9 @@ object ExifAndVaultManager {
                 bitmap
             }
 
+            val clampedQuality = jpegQuality.coerceIn(70, 100)
             FileOutputStream(tempFile).use { fos ->
-                bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, 100, fos)
+                bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, clampedQuality, fos)
             }
 
             // Preserve photographic EXIF tags safely on tempFile before streaming into MediaStore
@@ -361,8 +434,22 @@ object ExifAndVaultManager {
                         val num = (info.rawFocalLengthMm * 100f).roundToInt()
                         exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")
                     }
-                    if (info.focalLength35mm > 0) {
-                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, info.focalLength35mm.toString())
+                    val is2xCrop = info.subLens == SubLensCategory.INSENSOR_CROP_2X
+                    val resolved35mm = when {
+                        is2xCrop && info.focalLength35mm in 42..65 -> info.focalLength35mm
+                        is2xCrop -> 52
+                        else -> info.focalLength35mm
+                    }
+                    if (resolved35mm > 0) {
+                        exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, resolved35mm.toString())
+                    }
+                    if (is2xCrop) {
+                        exif.setAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO, "2.0")
+                    } else if (info.digitalZoomRatio > 1.05f) {
+                        exif.setAttribute(
+                            ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+                            String.format(Locale.US, "%.2f", info.digitalZoomRatio)
+                        )
                     }
                 }
                 // Explicitly lock TAG_ORIENTATION to ORIENTATION_NORMAL ("1") and upright pixel dimensions

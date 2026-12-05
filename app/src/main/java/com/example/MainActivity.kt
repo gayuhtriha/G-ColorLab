@@ -61,7 +61,12 @@ import com.example.viewmodel.GColorLabViewModel
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        private const val KEY_LAST_HANDLED_SHARE_SIGNATURE = "gcolorlab_last_handled_share_signature"
+    }
+
     private val appViewModel: GColorLabViewModel by viewModels()
+    private var lastHandledShareSignature: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +84,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        lastHandledShareSignature = savedInstanceState?.getString(KEY_LAST_HANDLED_SHARE_SIGNATURE)
         if (savedInstanceState == null) {
             handleIncomingExternalIntent(intent)
         }
@@ -94,6 +100,13 @@ class MainActivity : ComponentActivity() {
                     GColorLabRootApp(viewModel = appViewModel)
                 }
             }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        lastHandledShareSignature?.let { sig ->
+            outState.putString(KEY_LAST_HANDLED_SHARE_SIGNATURE, sig)
         }
     }
 
@@ -125,6 +138,11 @@ class MainActivity : ComponentActivity() {
                     intent = incoming,
                     maxItems = ShareIntentValidator.MAX_SHARED_IMAGE_URIS
                 )
+                val shareSig = "${incoming.action}:${incoming.type}:${safeUris.joinToString("|")}"
+                if (shareSig == lastHandledShareSignature && safeUris.isNotEmpty()) {
+                    return
+                }
+                lastHandledShareSignature = shareSig
                 if (safeUris.isNotEmpty()) {
                     appViewModel.loadPhotosIntoEditor(safeUris, openEditorTab = true)
                 } else {
@@ -176,6 +194,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
     val editorState by viewModel.editorState.collectAsStateWithLifecycle()
     val vaultMessage by viewModel.vaultMessage.collectAsStateWithLifecycle()
     val aiEndpointConfig by viewModel.aiEndpointConfig.collectAsStateWithLifecycle()
+    val exportJpegQuality by viewModel.exportJpegQuality.collectAsStateWithLifecycle()
 
     // BackHandler on secondary tabs returns cleanly to STUDIO_HUB
     BackHandler(enabled = currentTab != AppTab.STUDIO_HUB) {
@@ -261,6 +280,8 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             savedEdits = savedEdits,
                             vaultMessage = vaultMessage,
                             aiEndpointConfig = aiEndpointConfig,
+                            exportJpegQuality = exportJpegQuality,
+                            onSelectExportJpegQuality = viewModel::setExportJpegQuality,
                             onDismissVaultMessage = viewModel::clearVaultMessage,
                             onNavigateTab = viewModel::selectTab,
                             onImportPhotosToEditor = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = true) },
@@ -271,6 +292,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onExportVault = viewModel::exportGclabVaultToUri,
                             onImportVault = viewModel::importGclabVaultFromUri,
                             onSaveAiEndpoints = viewModel::saveAiEndpointOverrides,
+                            onSaveAiEndpointsWithKey = viewModel::saveAiEndpointOverridesWithKey,
                             onResetAiEndpoints = viewModel::resetAiEndpointOverrides
                         )
 
@@ -321,6 +343,8 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             selectedTargetId = selectedTargetId,
                             selectedBrand = selectedBrand,
                             personalTaste = personalTaste,
+                            exportJpegQuality = exportJpegQuality,
+                            onSelectExportJpegQuality = viewModel::setExportJpegQuality,
                             onImportPhotos = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = false) },
                             onSelectQueuePhoto = viewModel::selectQueuePhoto,
                             onExportBatchQueue = viewModel::exportBatchQueueToGallery,
@@ -329,6 +353,8 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onSelectBrand = viewModel::selectBrandFilter,
                             onSelectTarget = viewModel::selectTargetProfile,
                             onUpdateSliders = viewModel::updateSliders,
+                            onUpdateSlidersInteractive = viewModel::updateSlidersInteractive,
+                            onSliderDragFinished = viewModel::finishSliderInteractiveDrag,
                             onToggleBeforeAfter = viewModel::toggleBeforeAfter,
                             onUpdateSplitFraction = viewModel::updateSplitFraction,
                             onRunSceneAiMatch = viewModel::runSceneAwareAiAutoMatch,

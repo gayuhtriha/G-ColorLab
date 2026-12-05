@@ -135,7 +135,8 @@ object PanoramaCarouselExporter {
         gradedPanorama: Bitmap,
         targetProfileName: String,
         exifInfo: ExifInspectionResult?,
-        preferWideGamutP3: Boolean
+        preferWideGamutP3: Boolean,
+        jpegQuality: Int = com.example.model.ExportJpegQuality.IDEAL_92.quality
     ): List<Uri> {
         val geom = computeCarouselGeometry(gradedPanorama.width, gradedPanorama.height)
         val savedUris = ArrayList<Uri>(geom.totalOutputSlideCount)
@@ -151,10 +152,13 @@ object PanoramaCarouselExporter {
                 rect.height
             )
             try {
-                UltraHdrGainmapHelper.preserveGainmapOnTransform(
-                    gradedPanorama,
-                    sliceBmp,
-                    android.graphics.Matrix()
+                UltraHdrGainmapHelper.preserveGainmapOnCrop(
+                    source = gradedPanorama,
+                    cropped = sliceBmp,
+                    cropLeft = rect.left,
+                    cropTop = rect.top,
+                    cropWidth = rect.width,
+                    cropHeight = rect.height
                 )
                 val slideExif = exifInfo?.copy(
                     imageWidthPx = sliceBmp.width,
@@ -166,7 +170,8 @@ object PanoramaCarouselExporter {
                     targetProfileName = "${targetProfileName}_XPan_${idx + 1}of${geom.slideCount}",
                     exifInfo = slideExif,
                     isInternalCapture = isInternal,
-                    preferWideGamutP3 = preferWideGamutP3
+                    preferWideGamutP3 = preferWideGamutP3,
+                    jpegQuality = jpegQuality
                 )
                 if (uri != null) {
                     savedUris.add(uri)
@@ -243,7 +248,8 @@ object PanoramaCarouselExporter {
                 targetProfileName = "${targetProfileName}_XPan_FullFrame",
                 exifInfo = summaryExif,
                 isInternalCapture = isInternal,
-                preferWideGamutP3 = preferWideGamutP3
+                preferWideGamutP3 = preferWideGamutP3,
+                jpegQuality = jpegQuality
             )
             if (summaryUri != null) {
                 savedUris.add(summaryUri)

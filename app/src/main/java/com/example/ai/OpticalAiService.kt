@@ -1,6 +1,7 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
@@ -24,12 +25,17 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 import kotlin.math.max
 
 private const val TAG = "OpticalAiService"
@@ -243,6 +249,129 @@ class OpticalAiService(
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
+    /**
+     * Executes structured JSON generation via `Firebase.ai` first (primary -> fallback), and ONLY if
+     * `Firebase.ai` fails (e.g., App Check 403 on sideloaded standalone APK outside Play Store) AND
+     * the user explicitly configured a Custom Gemini API Key in private SharedPreferences, falls back
+     * to direct HTTPS Gemini REST (`x-goog-api-key` header). Fails fast when offline or when no custom key is set.
+     */
+    private suspend fun runJsonWithOptionalCustomKeyFallback(
+        schemaKey: String,
+        schema: Schema,
+        bitmaps: List<Bitmap>,
+        promptText: String
+    ): String {
+        val prompt = content {
+            bitmaps.forEach { image(it) }
+            text(promptText)
+        }
+        val (primaryModel, fallbackModel) = resolveJsonModelPair(schemaKey, schema)
+        try {
+            return runWithFallback(primaryModel, fallbackModel) { model ->
+                val buf = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+                buf.toString()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (firebaseErr: Exception) {
+            val cfg = endpointProvider()
+            val customKey = AiModelEndpointConfig.sanitizeApiKey(cfg.userCustomApiKey)
+                ?: throw firebaseErr
+            Log.w(TAG, "Firebase.ai failed (${firebaseErr.message}); attempting user Custom API Key fallback")
+            val primaryId = AiModelEndpointConfig.sanitizeModelName(cfg.effectivePrimaryModel)
+                ?: AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL
+            val fallbackId = AiModelEndpointConfig.sanitizeModelName(cfg.effectiveFallbackModel)
+                ?: AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL
+            return try {
+                withTimeout(PRIMARY_TIMEOUT_MS) {
+                    executeGeminiRestJsonFallback(primaryId, customKey, promptText, bitmaps)
+                }
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeGeminiRestJsonFallback(fallbackId, customKey, promptText, bitmaps)
+                }
+            } catch (_: Exception) {
+                withTimeout(FALLBACK_TIMEOUT_MS) {
+                    executeGeminiRestJsonFallback(fallbackId, customKey, promptText, bitmaps)
+                }
+            }
+        }
+    }
+
+    private suspend fun executeGeminiRestJsonFallback(
+        modelId: String,
+        apiKey: String,
+        promptText: String,
+        bitmaps: List<Bitmap>
+    ): String = withContext(Dispatchers.IO) {
+        val partsArray = JSONArray()
+        for (bmp in bitmaps) {
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 84, baos)
+            val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            partsArray.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", b64)
+                )
+            )
+        }
+        partsArray.put(JSONObject().put("text", promptText))
+
+        val payload = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("maxOutputTokens", 4096)
+            )
+
+        val endpointUrl = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+        val conn = (endpointUrl.openConnection() as HttpsURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                throw IllegalStateException("Custom Gemini API HTTP $code")
+            }
+            val root = JSONObject(rawBody)
+            val candParts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            val sb = StringBuilder()
+            if (candParts != null) {
+                for (i in 0 until candParts.length()) {
+                    val partObj = candParts.optJSONObject(i) ?: continue
+                    if (!partObj.optBoolean("thought", false)) {
+                        sb.append(partObj.optString("text", ""))
+                    }
+                }
+            }
+            sb.toString().trim()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun downscaleForAiPayload(src: Bitmap, maxDim: Int = 768): Bitmap {
         val longest = max(src.width, src.height)
         if (longest <= maxDim) return src
@@ -297,29 +426,21 @@ class OpticalAiService(
             }
         }
         val jsonStr = try {
-            val prompt = content {
-                safeSamples.forEach { image(it) }
-                text(
-                    """
-                    Anda adalah Principal Optical Color Scientist. Berikut adalah hingga ${safeSamples.size} sampel medoid terstratifikasi yang mewakili distribusi batch foto kamera '$cameraLabel' tanpa asumsi stereotip merek.
-                    Telemetri fisik teragregasi penuh (seluruh sampel batch Oklab, sub-lensa, cahaya & MTF lokal): $localStatsSummary.
-                    Ukur karakter pemrosesan ISP secara objektif:
-                    1. Rasio ringing halo 1-2px di tepi kontras tinggi (haloOvershootSeverity) vs tekstur asli.
-                    2. Defisit mikro-varians / penghalusan cat air di area bayangan & midtone rata (microVarianceDeficit).
-                    3. Bias pencerahan/pemutihan kulit buatan (skinBiasDeltaL) dan pergeseran saturasi kulit (skinBiasDeltaChroma) pada koridor Oklab ~52°.
-                    4. Bias saturasi & hue 12-pita spektral (setiap 30° dari 0° hingga 330°; pisahkan merah vermilion 30° dari kulit manusia 60° dan kuning amber 90°).
-                    """.trimIndent()
-                )
-            }
-
-            val (primarySourceModel, fallbackSourceModel) = resolveJsonModelPair("source", sourceDnaSchema)
-            runWithFallback(primarySourceModel, fallbackSourceModel) { model ->
-                val buf = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buf.append(chunk.text.orEmpty())
-                }
-                buf.toString()
-            }
+            val promptText = """
+                Anda adalah Principal Optical Color Scientist. Berikut adalah hingga ${safeSamples.size} sampel medoid terstratifikasi yang mewakili distribusi batch foto kamera '$cameraLabel' tanpa asumsi stereotip merek.
+                Telemetri fisik teragregasi penuh (seluruh sampel batch Oklab, sub-lensa, cahaya & MTF lokal): $localStatsSummary.
+                Ukur karakter pemrosesan ISP secara objektif:
+                1. Rasio ringing halo 1-2px di tepi kontras tinggi (haloOvershootSeverity) vs tekstur asli.
+                2. Defisit mikro-varians / penghalusan cat air di area bayangan & midtone rata (microVarianceDeficit).
+                3. Bias pencerahan/pemutihan kulit buatan (skinBiasDeltaL) dan pergeseran saturasi kulit (skinBiasDeltaChroma) pada koridor Oklab ~52°.
+                4. Bias saturasi & hue 12-pita spektral (setiap 30° dari 0° hingga 330°; pisahkan merah vermilion 30° dari kulit manusia 60° dan kuning amber 90°).
+            """.trimIndent()
+            runJsonWithOptionalCustomKeyFallback(
+                schemaKey = "source",
+                schema = sourceDnaSchema,
+                bitmaps = safeSamples,
+                promptText = promptText
+            )
         } finally {
             tempScaled.forEach { if (!it.isRecycled) it.recycle() }
         }
@@ -383,26 +504,18 @@ class OpticalAiService(
         }
 
         val jsonStr = try {
-            val prompt = content {
-                safeRefs.forEach { image(it) }
-                text(
-                    """
-                    Anda adalah Master Film & Camera Optical Scientist. Berikut adalah ${safeRefs.size} sampel medoid terstratifikasi dari batch ${localStats.size} foto referensi asli ${brandSystem.displayName}.
-                    $telemetryBlock
-                    PENTING (Scene-Normalized De-Biasing): Pisahkan warna pencahayaan adegan sesaat (misal lampu tungsten malam, golden hour, atau bayangan biru) dari karakter optik intrinsik sensor/emulsi kamera/film ini agar profil yang diekstrak tetap netral dan akurat saat diterapkan pada foto siang hari!
-                    Ekstrak kurva tonal intrinsik (shadowToe, midtoneGamma, soft-knee highlightShoulder), cross-talk 12-pita spektral setiap 30° (0°, 30° Vermilion, 60° Skin Corridor, 90° Amber, 120°..330°) antara zona bayangan & midtone, 3D Pop, halation, dan tekstur butirannya.
-                    """.trimIndent()
-                )
-            }
-
-            val (primaryTargetModel, fallbackTargetModel) = resolveJsonModelPair("target", targetDnaSchema)
-            runWithFallback(primaryTargetModel, fallbackTargetModel) { model ->
-                val buf = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buf.append(chunk.text.orEmpty())
-                }
-                buf.toString()
-            }
+            val promptText = """
+                Anda adalah Master Film & Camera Optical Scientist. Berikut adalah ${safeRefs.size} sampel medoid terstratifikasi dari batch ${localStats.size} foto referensi asli ${brandSystem.displayName}.
+                $telemetryBlock
+                PENTING (Scene-Normalized De-Biasing): Pisahkan warna pencahayaan adegan sesaat (misal lampu tungsten malam, golden hour, atau bayangan biru) dari karakter optik intrinsik sensor/emulsi kamera/film ini agar profil yang diekstrak tetap netral dan akurat saat diterapkan pada foto siang hari!
+                Ekstrak kurva tonal intrinsik (shadowToe, midtoneGamma, soft-knee highlightShoulder), cross-talk 12-pita spektral setiap 30° (0°, 30° Vermilion, 60° Skin Corridor, 90° Amber, 120°..330°) antara zona bayangan & midtone, 3D Pop, halation, dan tekstur butirannya.
+            """.trimIndent()
+            runJsonWithOptionalCustomKeyFallback(
+                schemaKey = "target",
+                schema = targetDnaSchema,
+                bitmaps = safeRefs,
+                promptText = promptText
+            )
         } finally {
             tempScaled.forEach { if (!it.isRecycled) it.recycle() }
         }
@@ -451,25 +564,18 @@ class OpticalAiService(
         currentSliders: EditSliders
     ): SceneAutoAdaptAiResult {
         val scaled = downscaleForAiPayload(photo, 768)
-        val prompt = content {
-            image(scaled)
-            text(
-                """
-                Sesuaikan parameter pengeditan optik foto ini agar benar-benar identik dengan kamera '${target.name}' (${target.subtitle}),
-                mengingat foto diambil dari '${source.profileName}' (oversharpen=${source.digitalOversharpenIndex}, haloOvershoot=${source.haloOvershootIndex}, microVarDeficit=${source.microVarianceDeficit}, HDR shadow=${source.hdrShadowLiftBias}).
-                Perhatikan pencahayaan spesifik di foto ini, perlindungan elipsoid kulit Oklab 3D, sorotan lampu untuk halation, dan kedalaman bayangan.
-                """.trimIndent()
-            )
-        }
+        val promptText = """
+            Sesuaikan parameter pengeditan optik foto ini agar benar-benar identik dengan kamera '${target.name}' (${target.subtitle}),
+            mengingat foto diambil dari '${source.profileName}' (oversharpen=${source.digitalOversharpenIndex}, haloOvershoot=${source.haloOvershootIndex}, microVarDeficit=${source.microVarianceDeficit}, HDR shadow=${source.hdrShadowLiftBias}).
+            Perhatikan pencahayaan spesifik di foto ini, perlindungan elipsoid kulit Oklab 3D, sorotan lampu untuk halation, dan kedalaman bayangan.
+        """.trimIndent()
 
-        val (primarySceneModel, fallbackSceneModel) = resolveJsonModelPair("scene", sceneAdaptSchema)
-        val jsonStr = runWithFallback(primarySceneModel, fallbackSceneModel) { model ->
-            val buf = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buf.append(chunk.text.orEmpty())
-            }
-            buf.toString()
-        }
+        val jsonStr = runJsonWithOptionalCustomKeyFallback(
+            schemaKey = "scene",
+            schema = sceneAdaptSchema,
+            bitmaps = listOf(scaled),
+            promptText = promptText
+        )
         if (jsonStr.isBlank()) throw IllegalStateException("Respons Scene-Aware AI kosong.")
 
         val obj = JSONObject(jsonStr)

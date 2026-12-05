@@ -1,9 +1,11 @@
 package com.example.data
 
+import androidx.annotation.Keep
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
+@Keep
 @Entity(tableName = "source_sensor_dna")
 data class SourceSensorDnaEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -34,6 +36,7 @@ data class SourceSensorDnaEntity(
     @ColumnInfo(defaultValue = "0.0") val skinBiasDeltaChroma: Float = 0.0f
 )
 
+@Keep
 @Entity(tableName = "target_camera_dna")
 data class TargetCameraDnaEntity(
     @PrimaryKey val id: String,
@@ -82,6 +85,7 @@ data class TargetCameraDnaEntity(
     @ColumnInfo(defaultValue = "0.38") val regularizationLambda: Float = 0.38f
 )
 
+@Keep
 @Entity(tableName = "personal_taste_profile")
 data class PersonalTasteEntity(
     @PrimaryKey val id: Int = 1,
@@ -96,6 +100,7 @@ data class PersonalTasteEntity(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+@Keep
 @Entity(tableName = "saved_edits")
 data class SavedEditEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,

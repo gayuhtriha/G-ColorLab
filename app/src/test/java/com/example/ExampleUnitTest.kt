@@ -11,6 +11,7 @@ import com.example.engine.CameraSensorProbe
 import com.example.engine.ComputeTier
 import com.example.engine.CubeLutExporter
 import com.example.engine.DeviceCapabilityResolver
+import com.example.engine.DirectCamera2Math
 import com.example.engine.IndexedSampleTelemetry
 import com.example.engine.LensSwitchTopology
 import com.example.engine.MediaPickerLimitHelper
@@ -22,11 +23,13 @@ import com.example.engine.UltraHdrGainmapHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
 import com.example.model.ExifInspectionResult
+import com.example.model.ExportJpegQuality
 import com.example.model.ImageOpticalStats
 import com.example.model.LightingBucket
 import com.example.model.SPECTRAL_BAND_COUNT
 import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
+import com.example.viewmodel.GColorLabViewModel
 import com.google.firebase.ai.type.ThinkingLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1150,4 +1153,466 @@ class ExampleUnitTest {
         val capped = ShareIntentValidator.capSafeBatch(eightyItems)
         assertEquals(50, capped.size)
     }
+
+    @Test
+    fun `native camera2 probing math resolves hidden system id 2 ultra wide 1x pixel binned and 2x crop without 50mp lag`() {
+        assertEquals(15, DirectCamera2Math.MAX_PROBING_CAMERA_ID)
+        assertEquals(4656, DirectCamera2Math.MAX_AUTO_BINNED_JPEG_EDGE_PX)
+        assertEquals(1920, DirectCamera2Math.MAX_PREVIEW_STREAM_EDGE_PX)
+
+        // Exact 35mm-equivalent geometry: focalMm * 43.2666f / hypot(sensorW, sensorH)
+        val mainEq35 = DirectCamera2Math.computeExact35mmEquivalent(4.94f, 6.40f, 4.80f) // ~26.71mm
+        val hiddenUwEq35 = DirectCamera2Math.computeExact35mmEquivalent(1.65f, 3.67f, 2.76f) // ~15.55mm
+        val frontEq35 = DirectCamera2Math.computeExact35mmEquivalent(2.48f, 3.60f, 2.70f) // ~23.84mm
+        assertTrue("Main 1x eq35mm must sit in 22..35mm, got $mainEq35", mainEq35 in 22.0f..35.0f)
+        assertTrue("Hidden ID=2 Ultra-Wide eq35mm must be < 21.0mm, got $hiddenUwEq35", hiddenUwEq35 < 21.0f)
+
+        val rig = DirectCamera2Math.buildDirectCamera2Rig(
+            specs = listOf(
+                // System ID "0": 50MP Sony IMX882 (binned default 4096x3072; 8192x6144 must be ignored automatically)
+                DirectCamera2Math.NativeCamera2SensorSpec(
+                    cameraId = "0",
+                    lensFacing = DirectCamera2Math.FACING_BACK,
+                    focalMm = 4.94f,
+                    eq35mm = mainEq35,
+                    fNumber = 1.59f,
+                    sensorWidthMm = 6.40f,
+                    sensorHeightMm = 4.80f,
+                    activeArrayWidthPx = 8192,
+                    activeArrayHeightPx = 6144,
+                    standardJpegSizes = listOf(
+                        DirectCamera2Math.PixelSize(8192, 6144),
+                        DirectCamera2Math.PixelSize(4096, 3072),
+                        DirectCamera2Math.PixelSize(4096, 2304),
+                        DirectCamera2Math.PixelSize(1920, 1080)
+                    ),
+                    previewSizes = listOf(
+                        DirectCamera2Math.PixelSize(3840, 2160),
+                        DirectCamera2Math.PixelSize(1920, 1440),
+                        DirectCamera2Math.PixelSize(1440, 1080)
+                    )
+                ),
+                // System ID "1": Front sensor (binned default 2592x1944)
+                DirectCamera2Math.NativeCamera2SensorSpec(
+                    cameraId = "1",
+                    lensFacing = DirectCamera2Math.FACING_FRONT,
+                    focalMm = 2.48f,
+                    eq35mm = frontEq35,
+                    fNumber = 2.20f,
+                    sensorWidthMm = 3.60f,
+                    sensorHeightMm = 2.70f,
+                    activeArrayWidthPx = 5184,
+                    activeArrayHeightPx = 3880,
+                    sensorOrientationDeg = 270,
+                    standardJpegSizes = listOf(
+                        DirectCamera2Math.PixelSize(5184, 3880),
+                        DirectCamera2Math.PixelSize(2592, 1944),
+                        DirectCamera2Math.PixelSize(1920, 1080)
+                    ),
+                    previewSizes = listOf(
+                        DirectCamera2Math.PixelSize(1440, 1080),
+                        DirectCamera2Math.PixelSize(1280, 720)
+                    )
+                ),
+                // System ID "2": Hidden Ultra-Wide 8MP (1.65mm f/2.2, 3280x2464) discovered via direct ID 0..15 probing!
+                DirectCamera2Math.NativeCamera2SensorSpec(
+                    cameraId = "2",
+                    lensFacing = DirectCamera2Math.FACING_BACK,
+                    focalMm = 1.65f,
+                    eq35mm = hiddenUwEq35,
+                    fNumber = 2.20f,
+                    sensorWidthMm = 3.67f,
+                    sensorHeightMm = 2.76f,
+                    activeArrayWidthPx = 3280,
+                    activeArrayHeightPx = 2464,
+                    standardJpegSizes = listOf(
+                        DirectCamera2Math.PixelSize(3280, 2464),
+                        DirectCamera2Math.PixelSize(3280, 1848),
+                        DirectCamera2Math.PixelSize(1920, 1440)
+                    ),
+                    previewSizes = listOf(
+                        DirectCamera2Math.PixelSize(1920, 1440),
+                        DirectCamera2Math.PixelSize(1280, 960)
+                    )
+                )
+            )
+        )
+
+        val uwOpt = rig.resolveOption(DirectCamera2Math.FACING_BACK, "0.6x")
+        assertEquals("0.6x", uwOpt.key)
+        assertEquals("2", uwOpt.targetCameraId)
+        assertEquals(SubLensCategory.ULTRA_WIDE, uwOpt.subLensCategory)
+        assertEquals(3280, uwOpt.captureSize.width)
+        assertEquals(2464, uwOpt.captureSize.height)
+        assertTrue(uwOpt.previewSize.longestEdge <= 1920)
+
+        val mainOpt = rig.resolveOption(DirectCamera2Math.FACING_BACK, "1x")
+        assertEquals("1x", mainOpt.key)
+        assertEquals("0", mainOpt.targetCameraId)
+        assertEquals(SubLensCategory.MAIN_WIDE, mainOpt.subLensCategory)
+        assertEquals("Automatic pixel-binned capture must pick 4096x3072 and skip 8192x6144", 4096, mainOpt.captureSize.width)
+        assertEquals(3072, mainOpt.captureSize.height)
+        assertEquals(1920, mainOpt.previewSize.width)
+        assertEquals(1440, mainOpt.previewSize.height)
+
+        val crop2xOpt = rig.resolveOption(DirectCamera2Math.FACING_BACK, "2x")
+        assertEquals("2x", crop2xOpt.key)
+        assertEquals("0", crop2xOpt.targetCameraId)
+        assertEquals(SubLensCategory.INSENSOR_CROP_2X, crop2xOpt.subLensCategory)
+        assertEquals(2.0f, crop2xOpt.zoomRatio, 1e-4f)
+        assertTrue(crop2xOpt.focal35mmRounded in 50..56)
+
+        val frontOpt = rig.resolveOption(DirectCamera2Math.FACING_FRONT, "1x")
+        assertEquals("1", frontOpt.targetCameraId)
+        assertEquals(2592, frontOpt.captureSize.width)
+        assertEquals(1944, frontOpt.captureSize.height)
+
+        // < API 30 SCALER_CROP_REGION 50% center window for 2.0x zoom
+        val centerCrop2x = DirectCamera2Math.computeCenterCropRegion(0, 0, 4096, 3072, 2.0f)
+        assertEquals(2048, centerCrop2x.width)
+        assertEquals(1536, centerCrop2x.height)
+        assertEquals(1024, centerCrop2x.left)
+        assertEquals(768, centerCrop2x.top)
+
+        // Accurate JPEG_ORIENTATION across back (90°) and front (270°) sensors
+        assertEquals(90, DirectCamera2Math.computeJpegOrientation(90, isFrontFacing = false, surfaceRotationDegrees = 0))
+        assertEquals(0, DirectCamera2Math.computeJpegOrientation(90, isFrontFacing = false, surfaceRotationDegrees = 90))
+        assertEquals(270, DirectCamera2Math.computeJpegOrientation(270, isFrontFacing = true, surfaceRotationDegrees = 0))
+    }
+
+    @Test
+    fun `dual resolution slider drag downscales to 840px and visual lossless jpeg defaults to 92 percent`() {
+        // 1. Visual-Lossless JPEG Export Compression default = 92% + 85% / 92% / 98% options
+        assertEquals(ExportJpegQuality.IDEAL_92, ExportJpegQuality.DEFAULT)
+        assertEquals(92, ExportJpegQuality.DEFAULT.quality)
+        assertEquals("Ringkas 85%", ExportJpegQuality.COMPACT_85.settingsLabel)
+        assertEquals("Ideal 92% [Default]", ExportJpegQuality.IDEAL_92.settingsLabel)
+        assertEquals("Master Cetak 98%", ExportJpegQuality.MASTER_98.settingsLabel)
+        assertEquals(ExportJpegQuality.COMPACT_85, ExportJpegQuality.fromQualityInt(85))
+        assertEquals(ExportJpegQuality.IDEAL_92, ExportJpegQuality.fromQualityInt(92))
+        assertEquals(ExportJpegQuality.MASTER_98, ExportJpegQuality.fromQualityInt(98))
+
+        // 2. Dual-Resolution Interactive Slider Drag constants & proportional scaling
+        assertEquals(840, GColorLabViewModel.DRAG_PREVIEW_MAX_EDGE_PX)
+        assertEquals(1600, GColorLabViewModel.SHARP_PREVIEW_MAX_EDGE_PX)
+        assertEquals(120L, GColorLabViewModel.SLIDER_SETTLE_DELAY_MS)
+
+        val (dragW, dragH) = GColorLabViewModel.computeDownscaledDimensions(1600, 1200, 840)
+        assertEquals(840, dragW)
+        assertEquals(630, dragH)
+
+        val (smallW, smallH) = GColorLabViewModel.computeDownscaledDimensions(720, 540, 840)
+        assertEquals(720, smallW)
+        assertEquals(540, smallH)
+    }
+
+    @Test
+    fun `source dna hygiene filter rejects gcolorlab graded photos and exifless screenshots while cube lut stays pure d65`() {
+        // 1. Reject already-graded G-ColorLab exports to prevent self-feedback loops
+        val gradedExif = ExifInspectionResult(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "G-ColorLab • Leica M11 Classic",
+            exifSignatureKey = "xiaomi_24069pc21g_stock",
+            displaySourceLabel = "Xiaomi 24069PC21G (Stock ISP)",
+            focalLength35mm = 26,
+            subLens = SubLensCategory.MAIN_WIDE,
+            fNumber = 1.59f,
+            iso = 100,
+            shutterSpeed = "1/250s",
+            detectedLighting = LightingBucket.DAYLIGHT,
+            isInternalLockedPipeline = false,
+            rawExposureTimeSec = "0.004",
+            hasRawCameraMakeOrModel = true
+        )
+        assertEquals(
+            GColorLabRepository.SourceSampleVerdict.REJECTED_GCOLORLAB_GRADED,
+            GColorLabRepository.validateSourceCalibrationSample(gradedExif, allowInternalCapture = false)
+        )
+
+        // 2. Reject non-camera screenshots / chat downloads lacking both Make/Model and ExposureTime
+        val screenshotExif = ExifInspectionResult(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "",
+            exifSignatureKey = "xiaomi_24069pc21g_stock",
+            displaySourceLabel = "Xiaomi 24069PC21G (Stock ISP)",
+            focalLength35mm = 26,
+            subLens = SubLensCategory.MAIN_WIDE,
+            fNumber = 1.8f,
+            iso = 100,
+            shutterSpeed = "1/125s",
+            detectedLighting = LightingBucket.DAYLIGHT,
+            isInternalLockedPipeline = false,
+            rawExposureTimeSec = "",
+            hasRawCameraMakeOrModel = false
+        )
+        assertEquals(
+            GColorLabRepository.SourceSampleVerdict.REJECTED_MISSING_CAMERA_EXIF,
+            GColorLabRepository.validateSourceCalibrationSample(screenshotExif, allowInternalCapture = false)
+        )
+
+        // 3. Accept authentic camera photos from Gallery & live internal calibration captures
+        val authenticCameraExif = gradedExif.copy(software = "OS1.0.9.0.UNPMIXM")
+        assertEquals(
+            GColorLabRepository.SourceSampleVerdict.ACCEPTED,
+            GColorLabRepository.validateSourceCalibrationSample(authenticCameraExif, allowInternalCapture = false)
+        )
+        val liveInternalShot = gradedExif.copy(
+            software = "G-ColorLab Locked-ISP",
+            isInternalLockedPipeline = true
+        )
+        assertEquals(
+            GColorLabRepository.SourceSampleVerdict.ACCEPTED,
+            GColorLabRepository.validateSourceCalibrationSample(liveInternalShot, allowInternalCapture = true)
+        )
+
+        // 4. Optional Custom Gemini API Key sanitization & isolated endpoint resolution
+        assertNull(AiModelEndpointConfig.sanitizeApiKey(null))
+        assertNull(AiModelEndpointConfig.sanitizeApiKey("short_key"))
+        assertNull(AiModelEndpointConfig.sanitizeApiKey("bad key with spaces 1234567890"))
+        assertEquals(
+            "AIzaSyTestKey_Valid1234567890",
+            AiModelEndpointConfig.sanitizeApiKey("  AIzaSyTestKey_Valid1234567890  ")
+        )
+        val stateWithCustomKey = AiModelEndpointConfig.resolveEndpoints(
+            userPrimary = null,
+            userFallback = null,
+            userImage = null,
+            remoteValues = emptyMap(),
+            userApiKey = "AIzaSyTestKey_Valid1234567890"
+        )
+        assertTrue(stateWithCustomKey.hasCustomApiKey)
+        assertTrue(stateWithCustomKey.hasAnyUserOverride)
+
+        // 5. .cube 3D LUT evaluates strictly at pure neutral D65 white-point regardless of photo lighting EXIF
+        val srcDna = CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val portra = CuratedCameraProfiles.findBuiltInTargetById("kodak_portra_400")!!
+        val warmNightExif = authenticCameraExif.copy(
+            iso = 3200,
+            detectedLighting = LightingBucket.WARM_INDOOR,
+            subLens = SubLensCategory.ULTRA_WIDE
+        )
+        val lutWithNullExif = CubeLutExporter.generateCubeLutContent(
+            sourceDna = srcDna,
+            targetDna = portra,
+            sliders = EditSliders(),
+            exifInfo = null,
+            gridSize = 9
+        )
+        val lutWithWarmExif = CubeLutExporter.generateCubeLutContent(
+            sourceDna = srcDna,
+            targetDna = portra,
+            sliders = EditSliders(),
+            exifInfo = warmNightExif,
+            gridSize = 9
+        )
+        assertEquals(
+            "Exported .cube LUT must stay invariant to single-photo ambient EXIF (pure D65)",
+            lutWithNullExif,
+            lutWithWarmExif
+        )
+    }
+
+    @Test
+    fun `small sample confidence ramp damps 1 to 7 samples smoothly and hits 100 percent pure empirical at 8 samples`() {
+        // 1. Confidence curve: 0 samples = 1.0 (factory default), 1..7 = linear ramp toward neutral baseline, >= 8 = 1.0 (100% pure empirical)
+        assertEquals(1.0f, GColorLabRepository.computeSourceEmpiricalConfidence(0), 1e-5f)
+        assertEquals(0.125f, GColorLabRepository.computeSourceEmpiricalConfidence(1), 1e-5f)
+        assertEquals(0.50f, GColorLabRepository.computeSourceEmpiricalConfidence(4), 1e-5f)
+        assertEquals(0.875f, GColorLabRepository.computeSourceEmpiricalConfidence(7), 1e-5f)
+        assertEquals(1.0f, GColorLabRepository.computeSourceEmpiricalConfidence(8), 1e-5f)
+        assertEquals(1.0f, GColorLabRepository.computeSourceEmpiricalConfidence(32), 1e-5f)
+
+        val extremeSingleSample = CuratedCameraProfiles.createInitialInternalSourceProfile().copy(
+            sampleCount = 1,
+            wbTempBias = 0.16f,
+            wbTintBias = -0.12f,
+            skinBiasDeltaL = 0.08f
+        )
+        val damped1 = GColorLabRepository.applySmallSampleConfidenceRamp(extremeSingleSample)
+        assertEquals("1-sample sunset outlier must be damped to 12.5% WB shift", 0.02f, damped1.wbTempBias, 1e-4f)
+        assertEquals(-0.015f, damped1.wbTintBias, 1e-4f)
+        assertEquals(0.01f, damped1.skinBiasDeltaL, 1e-4f)
+
+        val mature8Samples = extremeSingleSample.copy(sampleCount = 8)
+        val undamped8 = GColorLabRepository.applySmallSampleConfidenceRamp(mature8Samples)
+        assertEquals("At >= 8 samples, empirical WB shift must reach 100% full strength", 0.16f, undamped8.wbTempBias, 1e-5f)
+        assertEquals(-0.12f, undamped8.wbTintBias, 1e-5f)
+        assertEquals(0.08f, undamped8.skinBiasDeltaL, 1e-5f)
+
+        // Verify SixStageOpticalEngine.resolveOpticalParams honors the confidence ramp automatically
+        val target = CuratedCameraProfiles.findBuiltInTargetById("leica_m11_classic")!!
+        val params1 = SixStageOpticalEngine.resolveOpticalParams(
+            width = 640, height = 480, sourceDna = extremeSingleSample, targetDna = target,
+            sliders = EditSliders(warmthBias = 0f), exifInfo = null, taste = null, capabilities = null, preferGpu = false
+        )
+        val params8 = SixStageOpticalEngine.resolveOpticalParams(
+            width = 640, height = 480, sourceDna = mature8Samples, targetDna = target,
+            sliders = EditSliders(warmthBias = 0f), exifInfo = null, taste = null, capabilities = null, preferGpu = false
+        )
+        assertTrue(abs(params8.rGain - 1f) > abs(params1.rGain - 1f) * 4f)
+        assertTrue(abs(params8.bGain - 1f) > abs(params1.bGain - 1f) * 4f)
+
+        // 2. POCO F6 Fixed-Focus AF Guard (ID=2 IMX355 0.6x & ID=1 OV20B Front have minFocusDistance=0.0f)
+        assertFalse(
+            "Fixed-focus 0.6x / Front lens (0.0 diopters) must NEVER fire AF_TRIGGER_START",
+            DirectCamera2Math.shouldTriggerAfOnTap(minimumFocusDistanceDiopters = 0.0f, availableAfModes = intArrayOf(0, 1, 4))
+        )
+        assertTrue(
+            "Variable-focus Main 1x IMX882 (10.0 diopters) must fire AF_TRIGGER_START + AE",
+            DirectCamera2Math.shouldTriggerAfOnTap(minimumFocusDistanceDiopters = 10.0f, availableAfModes = intArrayOf(0, 1, 4))
+        )
+
+        // 3. Physical gravity OrientationEventListener JPEG_ORIENTATION across portrait & landscape holds
+        assertEquals(90, DirectCamera2Math.computeJpegOrientationFromDeviceGravity(90, isFrontFacing = false, deviceGravityDegrees = 0))
+        assertEquals(180, DirectCamera2Math.computeJpegOrientationFromDeviceGravity(90, isFrontFacing = false, deviceGravityDegrees = 90))
+        assertEquals(0, DirectCamera2Math.computeJpegOrientationFromDeviceGravity(90, isFrontFacing = false, deviceGravityDegrees = 270))
+        assertEquals(270, DirectCamera2Math.computeJpegOrientationFromDeviceGravity(270, isFrontFacing = true, deviceGravityDegrees = 0))
+        assertEquals(180, DirectCamera2Math.computeJpegOrientationFromDeviceGravity(270, isFrontFacing = true, deviceGravityDegrees = 90))
+
+        // 4. 2x In-Sensor Crop EXIF roundtrip via DigitalZoomRatio = 2.0
+        assertEquals(
+            SubLensCategory.INSENSOR_CROP_2X,
+            ExifAndVaultManager.classifySubLens(focal35mm = 26, rawFocalMm = 4.94f, fNumber = 1.59f, digitalZoomRatio = 2.0f)
+        )
+    }
+
+    @Test
+    fun `cpu 512px tile ceiling 64px overlap clamping and gainmap crop rect prevent seam artifacts and coordinate shifts`() {
+        // 1. Verify hard constants: CPU padded tile <= 512px and halo/vignette overlap >= 64px
+        assertEquals(512, SixStageOpticalEngine.CPU_MAX_TILE_SIDE_PX)
+        assertEquals(64, SixStageOpticalEngine.MIN_HALO_TILE_OVERLAP_PX)
+
+        val fullW = 2000
+        val fullH = 1500
+        val tiles = SixStageOpticalEngine.computeTileSpecs(
+            fullW = fullW,
+            fullH = fullH,
+            maxTileSide = SixStageOpticalEngine.CPU_MAX_TILE_SIDE_PX,
+            overlapPx = SixStageOpticalEngine.MIN_HALO_TILE_OVERLAP_PX
+        )
+        assertTrue(tiles.size >= 12)
+
+        var totalCoveredArea = 0L
+        for (t in tiles) {
+            assertTrue("CPU padded tile width must never exceed 512px, got ${t.tileW}", t.tileW in 1..512)
+            assertTrue("CPU padded tile height must never exceed 512px, got ${t.tileH}", t.tileH in 1..512)
+            assertTrue("Padded left bound must clamp >= 0", t.padX0 in 0 until fullW)
+            assertTrue("Padded top bound must clamp >= 0", t.padY0 in 0 until fullH)
+            assertTrue("Padded right bound must clamp <= fullW", t.padX0 + t.tileW <= fullW)
+            assertTrue("Padded bottom bound must clamp <= fullH", t.padY0 + t.tileH <= fullH)
+            assertEquals("Exact core X offset inside padded buffer", t.coreX0 - t.padX0, t.cropOffsetX)
+            assertEquals("Exact core Y offset inside padded buffer", t.coreY0 - t.padY0, t.cropOffsetY)
+            if (t.coreX0 > 0) assertEquals(64, t.cropOffsetX)
+            if (t.coreY0 > 0) assertEquals(64, t.cropOffsetY)
+            totalCoveredArea += t.coreW.toLong() * t.coreH.toLong()
+        }
+        assertEquals("Core tiles must partition fullW x fullH with zero gaps and zero overlaps", fullW.toLong() * fullH.toLong(), totalCoveredArea)
+
+        // 2. End-to-end zero-shift & seam-free verification between full-frame CPU render and tiled+64px-padded render
+        val synthW = 360
+        val synthH = 300
+        val fullPixels = IntArray(synthW * synthH) { idx ->
+            val x = idx % synthW
+            val y = idx / synthW
+            val r = ((x * 255) / synthW).coerceIn(0, 255)
+            val g = ((y * 255) / synthH).coerceIn(0, 255)
+            val b = if ((x / 24 + y / 24) % 2 == 0) 220 else 45
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val srcDna = CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val tgtDna = CuratedCameraProfiles.findBuiltInTargetById("kodak_portra_400")!!
+        val params = SixStageOpticalEngine.resolveOpticalParams(
+            width = synthW,
+            height = synthH,
+            sourceDna = srcDna,
+            targetDna = tgtDna,
+            sliders = EditSliders(lensFalloff = 0.35f, emulsionHalation = 0.35f, microTextureGrain = 0.30f),
+            exifInfo = null,
+            taste = null,
+            capabilities = null,
+            preferGpu = false
+        )
+        assertTrue("Effective overlap in OpticalParams must be >= 64px", params.effectiveOverlapPx >= 64)
+
+        val singlePassOut = SixStageOpticalEngine.processArgbPixelsCpu(
+            pixels = fullPixels.copyOf(),
+            tileW = synthW,
+            tileH = synthH,
+            p = params,
+            coreX0 = 0,
+            coreY0 = 0,
+            coreW = synthW,
+            coreH = synthH,
+            padX0 = 0,
+            padY0 = 0
+        )
+
+        val subTiles = SixStageOpticalEngine.computeTileSpecs(
+            fullW = synthW,
+            fullH = synthH,
+            maxTileSide = 300,
+            overlapPx = 64
+        )
+        assertTrue("Expected multi-tile split, got ${subTiles.size}", subTiles.size >= 4)
+        val stitchedOut = IntArray(synthW * synthH)
+        for (st in subTiles) {
+            val padBuf = IntArray(st.tileW * st.tileH)
+            for (row in 0 until st.tileH) {
+                System.arraycopy(fullPixels, (st.padY0 + row) * synthW + st.padX0, padBuf, row * st.tileW, st.tileW)
+            }
+            val corePixels = SixStageOpticalEngine.processArgbPixelsCpu(
+                pixels = padBuf,
+                tileW = st.tileW,
+                tileH = st.tileH,
+                p = params,
+                coreX0 = st.coreX0,
+                coreY0 = st.coreY0,
+                coreW = st.coreW,
+                coreH = st.coreH,
+                padX0 = st.padX0,
+                padY0 = st.padY0
+            )
+            assertEquals(st.coreW * st.coreH, corePixels.size)
+            for (row in 0 until st.coreH) {
+                val srcRowStart = row * st.coreW
+                val dstRowStart = (st.coreY0 + row) * synthW + st.coreX0
+                System.arraycopy(corePixels, srcRowStart, stitchedOut, dstRowStart, st.coreW)
+            }
+        }
+
+        // Across tile boundaries, 64px overlap >> rMed guarantees exact zero-shift & seam-free match!
+        var maxChannelDiffAtSeam = 0
+        for (idx in singlePassOut.indices) {
+            val a = singlePassOut[idx]
+            val b = stitchedOut[idx]
+            val dr = abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF))
+            val dg = abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF))
+            val db = abs((a and 0xFF) - (b and 0xFF))
+            maxChannelDiffAtSeam = maxOf(maxChannelDiffAtSeam, dr, dg, db)
+        }
+        assertTrue(
+            "Stitched 64px-padded tiles must match full-frame render with <= 1 LSB across seams, got diff=$maxChannelDiffAtSeam",
+            maxChannelDiffAtSeam <= 1
+        )
+
+        // 3. Proportional Ultra HDR Gainmap crop rectangle math (for 65:24 XPan & 4:5 carousel slices)
+        // Source 4000x3000 with 1000x750 Gainmap cropped to XPan 4000x1476 centered at y=762:
+        val gmXpan = UltraHdrGainmapHelper.computeNormalizedGainmapCropRect(
+            srcWidth = 4000,
+            srcHeight = 3000,
+            cropLeft = 0,
+            cropTop = 762,
+            cropWidth = 4000,
+            cropHeight = 1476,
+            gainmapWidth = 1000,
+            gainmapHeight = 750
+        )
+        assertEquals(0, gmXpan.left)
+        assertEquals(1000, gmXpan.width)
+        assertEquals(191, gmXpan.top)
+        assertEquals(369, gmXpan.height)
+    }
 }
+

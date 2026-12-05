@@ -101,6 +101,7 @@ import com.example.engine.CubeLutExporter
 import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
+import com.example.model.ExportJpegQuality
 import com.example.viewmodel.EditorState
 import com.example.viewmodel.GenerativeFilmUiState
 import java.util.Locale
@@ -117,6 +118,8 @@ fun DarkroomEditorScreen(
     selectedTargetId: String,
     selectedBrand: CameraBrandSystem,
     personalTaste: PersonalTasteEntity?,
+    exportJpegQuality: ExportJpegQuality = ExportJpegQuality.DEFAULT,
+    onSelectExportJpegQuality: (ExportJpegQuality) -> Unit = {},
     onImportPhotos: (List<Uri>) -> Unit,
     onSelectQueuePhoto: (Int) -> Unit = {},
     onExportBatchQueue: () -> Unit = {},
@@ -125,6 +128,8 @@ fun DarkroomEditorScreen(
     onSelectBrand: (CameraBrandSystem) -> Unit,
     onSelectTarget: (TargetCameraDnaEntity) -> Unit,
     onUpdateSliders: ((EditSliders) -> EditSliders) -> Unit,
+    onUpdateSlidersInteractive: ((EditSliders) -> EditSliders) -> Unit = onUpdateSliders,
+    onSliderDragFinished: () -> Unit = {},
     onToggleBeforeAfter: (Boolean) -> Unit,
     onUpdateSplitFraction: (Float) -> Unit,
     onRunSceneAiMatch: () -> Unit,
@@ -242,6 +247,7 @@ fun DarkroomEditorScreen(
                     DarkroomCanvasSection(
                         editorState = editorState,
                         activeSource = activeSource,
+                        exportJpegQuality = exportJpegQuality,
                         onOpenSourceSheet = { showSourceSelectorSheet = true },
                         onPickPhoto = {
                             photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -270,11 +276,15 @@ fun DarkroomEditorScreen(
                         selectedTargetId = selectedTargetId,
                         selectedBrand = selectedBrand,
                         personalTaste = personalTaste,
+                        exportJpegQuality = exportJpegQuality,
+                        onSelectExportJpegQuality = onSelectExportJpegQuality,
                         generativeHint = generativeHint,
                         onGenerativeHintChange = { generativeHint = it },
                         onSelectBrand = onSelectBrand,
                         onSelectTarget = onSelectTarget,
                         onUpdateSliders = onUpdateSliders,
+                        onUpdateSlidersInteractive = onUpdateSlidersInteractive,
+                        onSliderDragFinished = onSliderDragFinished,
                         onRunSceneAiMatch = onRunSceneAiMatch,
                         onRunGenerativeFilm = { onRunGenerativeFilm(generativeHint) },
                         onToggleGenerativeOutput = onToggleGenerativeOutput,
@@ -300,6 +310,7 @@ fun DarkroomEditorScreen(
                 DarkroomCanvasSection(
                     editorState = editorState,
                     activeSource = activeSource,
+                    exportJpegQuality = exportJpegQuality,
                     onOpenSourceSheet = { showSourceSelectorSheet = true },
                     onPickPhoto = {
                         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -320,11 +331,15 @@ fun DarkroomEditorScreen(
                     selectedTargetId = selectedTargetId,
                     selectedBrand = selectedBrand,
                     personalTaste = personalTaste,
+                    exportJpegQuality = exportJpegQuality,
+                    onSelectExportJpegQuality = onSelectExportJpegQuality,
                     generativeHint = generativeHint,
                     onGenerativeHintChange = { generativeHint = it },
                     onSelectBrand = onSelectBrand,
                     onSelectTarget = onSelectTarget,
                     onUpdateSliders = onUpdateSliders,
+                    onUpdateSlidersInteractive = onUpdateSlidersInteractive,
+                    onSliderDragFinished = onSliderDragFinished,
                     onRunSceneAiMatch = onRunSceneAiMatch,
                     onRunGenerativeFilm = { onRunGenerativeFilm(generativeHint) },
                     onToggleGenerativeOutput = onToggleGenerativeOutput,
@@ -345,6 +360,7 @@ fun DarkroomEditorScreen(
 private fun DarkroomCanvasSection(
     editorState: EditorState,
     activeSource: SourceSensorDnaEntity?,
+    exportJpegQuality: ExportJpegQuality,
     onOpenSourceSheet: () -> Unit,
     onPickPhoto: () -> Unit,
     onSelectQueuePhoto: (Int) -> Unit,
@@ -418,7 +434,7 @@ private fun DarkroomCanvasSection(
                 } else {
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Simpan 100%", style = MaterialTheme.typography.labelLarge)
+                    Text("Simpan ${exportJpegQuality.quality}%", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -475,11 +491,20 @@ private fun DarkroomCanvasSection(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             val splitLineX = w * latestSplitFraction
-                            val touchNearSplitLine = latestSplitEnabled &&
-                                abs(firstDown.position.x - splitLineX) <= 32.dp.toPx()
+                            val handleCenterY = h * 0.5f
 
-                            var draggingSplitHandle = latestSplitEnabled &&
-                                (zoomScale <= 1.02f || touchNearSplitLine)
+                            // Dedicated Split Thumb Handle hit-box (28dp horizontal radius x 44dp vertical radius)
+                            val touchOnSplitHandle = latestSplitEnabled &&
+                                abs(firstDown.position.x - splitLineX) <= 28.dp.toPx() &&
+                                abs(firstDown.position.y - handleCenterY) <= 44.dp.toPx()
+
+                            // When zoomed in (> 1.05x), 1-finger drag pans the zoomed photo UNLESS the user
+                            // explicitly touches the central split thumb handle!
+                            var draggingSplitHandle = if (zoomScale > 1.05f) {
+                                touchOnSplitHandle
+                            } else {
+                                latestSplitEnabled && (touchOnSplitHandle || abs(firstDown.position.x - splitLineX) <= 36.dp.toPx() || zoomScale <= 1.02f)
+                            }
 
                             do {
                                 val event = awaitPointerEvent()
@@ -568,7 +593,7 @@ private fun DarkroomCanvasSection(
                         contentScale = ContentScale.Fit
                     )
 
-                    // Split Before/After Loupe Overlay (synced to zoom/pan layer + viewport-aligned split divider)
+                    // Split Before/After Loupe Overlay (synced to zoom/pan layer + dedicated tactile split thumb handle)
                     val origBmp = editorState.originalPreviewBitmap
                     if (editorState.showBeforeAfterSplit && origBmp != null) {
                         val split = editorState.splitFraction
@@ -580,11 +605,37 @@ private fun DarkroomCanvasSection(
                                         this@drawWithContent.drawContent()
                                     }
                                     val lineX = size.width * split
+                                    val midY = size.height * 0.5f
                                     drawLine(
                                         color = Color(0xFFD4AF6A),
                                         start = Offset(lineX, 0f),
                                         end = Offset(lineX, size.height),
                                         strokeWidth = 2.dp.toPx()
+                                    )
+                                    // Rangefinder brass thumb handle for conflict-free drag when zoomed > 1.05x
+                                    drawCircle(
+                                        color = Color(0xCC09090B),
+                                        radius = 16.dp.toPx(),
+                                        center = Offset(lineX, midY)
+                                    )
+                                    drawCircle(
+                                        color = Color(0xFFD4AF6A),
+                                        radius = 14.dp.toPx(),
+                                        center = Offset(lineX, midY)
+                                    )
+                                    val gripHalfH = 5.dp.toPx()
+                                    val gripGap = 3.dp.toPx()
+                                    drawLine(
+                                        color = Color(0xFF09090B),
+                                        start = Offset(lineX - gripGap, midY - gripHalfH),
+                                        end = Offset(lineX - gripGap, midY + gripHalfH),
+                                        strokeWidth = 1.6.dp.toPx()
+                                    )
+                                    drawLine(
+                                        color = Color(0xFF09090B),
+                                        start = Offset(lineX + gripGap, midY - gripHalfH),
+                                        end = Offset(lineX + gripGap, midY + gripHalfH),
+                                        strokeWidth = 1.6.dp.toPx()
                                     )
                                 }
                         ) {
@@ -843,11 +894,15 @@ private fun DarkroomControlsSection(
     selectedTargetId: String,
     selectedBrand: CameraBrandSystem,
     personalTaste: PersonalTasteEntity?,
+    exportJpegQuality: ExportJpegQuality,
+    onSelectExportJpegQuality: (ExportJpegQuality) -> Unit,
     generativeHint: String,
     onGenerativeHintChange: (String) -> Unit,
     onSelectBrand: (CameraBrandSystem) -> Unit,
     onSelectTarget: (TargetCameraDnaEntity) -> Unit,
     onUpdateSliders: ((EditSliders) -> EditSliders) -> Unit,
+    onUpdateSlidersInteractive: ((EditSliders) -> EditSliders) -> Unit,
+    onSliderDragFinished: () -> Unit,
     onRunSceneAiMatch: () -> Unit,
     onRunGenerativeFilm: () -> Unit,
     onToggleGenerativeOutput: (Boolean) -> Unit,
@@ -1042,49 +1097,56 @@ private fun DarkroomControlsSection(
                 valueText = "${(s.intensity * 100).roundToInt()}%",
                 value = s.intensity,
                 range = 0f..1.30f,
-                onValueChange = { v -> onUpdateSliders { it.copy(intensity = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(intensity = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "3D Optical Pop & De-Digitalize (MTF)",
                 valueText = "${(s.opticalPopDeDigitalize * 100).roundToInt()}%",
                 value = s.opticalPopDeDigitalize,
                 range = 0f..1f,
-                onValueChange = { v -> onUpdateSliders { it.copy(opticalPopDeDigitalize = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(opticalPopDeDigitalize = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "Skin-Tone Memory Lock",
                 valueText = "${(s.skinToneLock * 100).roundToInt()}%",
                 value = s.skinToneLock,
                 range = 0f..1f,
-                onValueChange = { v -> onUpdateSliders { it.copy(skinToneLock = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(skinToneLock = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "Micro-Texture / X-Trans Grain",
                 valueText = "${(s.microTextureGrain * 100).roundToInt()}%",
                 value = s.microTextureGrain,
                 range = 0f..1f,
-                onValueChange = { v -> onUpdateSliders { it.copy(microTextureGrain = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(microTextureGrain = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "Red-Layer Emulsion Halation",
                 valueText = "${(s.emulsionHalation * 100).roundToInt()}%",
                 value = s.emulsionHalation,
                 range = 0f..1f,
-                onValueChange = { v -> onUpdateSliders { it.copy(emulsionHalation = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(emulsionHalation = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "Pre-Curve Lens Cos⁴ Falloff",
                 valueText = "${(s.lensFalloff * 100).roundToInt()}%",
                 value = s.lensFalloff,
                 range = 0f..0.85f,
-                onValueChange = { v -> onUpdateSliders { it.copy(lensFalloff = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(lensFalloff = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
             OpticalDialSlider(
                 label = "Warmth Bias",
                 valueText = "${if (s.warmthBias >= 0) "+" else ""}${(s.warmthBias * 100).roundToInt()}",
                 value = s.warmthBias,
                 range = -0.45f..0.45f,
-                onValueChange = { v -> onUpdateSliders { it.copy(warmthBias = v) } }
+                onValueChange = { v -> onUpdateSlidersInteractive { it.copy(warmthBias = v) } },
+                onValueChangeFinished = onSliderDragFinished
             )
 
             // Signature Taste & Exhibition Optical Frame Toggles
@@ -1129,7 +1191,7 @@ private fun DarkroomControlsSection(
         }
     }
 
-    // 5. Pro Cinema & Exhibition Export Suite (3D LUT .cube + Seamless 65:24 -> 4:5 XPan Carousel)
+    // 5. Pro Cinema & Exhibition Export Suite (Visual-Lossless JPEG Quality + 3D LUT .cube + XPan Carousel)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1144,6 +1206,25 @@ private fun DarkroomControlsSection(
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.secondary
             )
+            Text(
+                text = "Kualitas Kompresi JPEG Visual-Lossless",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ExportJpegQuality.entries, key = { it.name }) { opt ->
+                    FilterChip(
+                        selected = exportJpegQuality == opt,
+                        onClick = { onSelectExportJpegQuality(opt) },
+                        label = { Text(opt.settingsLabel, style = MaterialTheme.typography.labelMedium) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("jpeg_quality_chip_${opt.quality}")
+                    )
+                }
+            }
             Text(
                 text = "Ekspor matriks warna Oklab 33×33×33 (.cube) untuk DaVinci/Premiere/Lightroom atau pecah panorama XPan 65:24 menjadi slide carousel 4:5 tanpa sambungan + bingkai Obsidian Matte.",
                 style = MaterialTheme.typography.bodySmall,
@@ -1201,7 +1282,8 @@ private fun OpticalDialSlider(
     valueText: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {}
 ) {
     Column {
         Row(
@@ -1214,6 +1296,7 @@ private fun OpticalDialSlider(
         Slider(
             value = value,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.secondary,

@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.content.Context
 import android.util.Log
+import androidx.annotation.Keep
 import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,12 +14,14 @@ import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "AiEndpointConfig"
 
+@Keep
 enum class EndpointSourceTier(val badgeLabel: String) {
     USER_OVERRIDE("Override Lokal"),
     REMOTE_CONFIG("Remote Config"),
     BUILT_IN_DEFAULT("Default Bawaan")
 }
 
+@Keep
 data class AiEndpointConfigState(
     val effectivePrimaryModel: String = AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL,
     val effectiveFallbackModel: String = AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL,
@@ -26,6 +29,7 @@ data class AiEndpointConfigState(
     val userPrimaryOverride: String = "",
     val userFallbackOverride: String = "",
     val userImageOverride: String = "",
+    val userCustomApiKey: String = "",
     val remotePrimaryModel: String? = null,
     val remoteFallbackModel: String? = null,
     val remoteImageModel: String? = null,
@@ -33,10 +37,14 @@ data class AiEndpointConfigState(
     val fallbackSource: EndpointSourceTier = EndpointSourceTier.BUILT_IN_DEFAULT,
     val imageSource: EndpointSourceTier = EndpointSourceTier.BUILT_IN_DEFAULT
 ) {
+    val hasCustomApiKey: Boolean
+        get() = userCustomApiKey.isNotBlank()
+
     val hasAnyUserOverride: Boolean
         get() = userPrimaryOverride.isNotBlank() ||
             userFallbackOverride.isNotBlank() ||
-            userImageOverride.isNotBlank()
+            userImageOverride.isNotBlank() ||
+            hasCustomApiKey
 }
 
 object AiModelEndpointConfig {
@@ -52,8 +60,10 @@ object AiModelEndpointConfig {
     const val PREF_USER_PRIMARY_MODEL = "user_override_ai_primary_model"
     const val PREF_USER_FALLBACK_MODEL = "user_override_ai_fallback_model"
     const val PREF_USER_IMAGE_MODEL = "user_override_ai_image_model"
+    const val PREF_USER_CUSTOM_API_KEY = "user_override_custom_gemini_api_key"
 
     private val SAFE_MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._-]{3,64}$")
+    private val SAFE_API_KEY_REGEX = Regex("^[a-zA-Z0-9._-]{16,128}$")
 
     /**
      * Sanitizes a Gemini model identifier:
@@ -73,6 +83,17 @@ object AiModelEndpointConfig {
         }
         if (stripped.length !in 3..64) return null
         return if (SAFE_MODEL_ID_REGEX.matches(stripped)) stripped else null
+    }
+
+    /**
+     * Sanitizes an optional user-entered Gemini API key (stored exclusively in private SharedPreferences
+     * for sideloaded APKs outside Play Store). Returns `null` when blank or malformed.
+     */
+    fun sanitizeApiKey(raw: String?): String? {
+        if (raw == null) return null
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return if (SAFE_API_KEY_REGEX.matches(trimmed)) trimmed else null
     }
 
     /**
@@ -98,11 +119,13 @@ object AiModelEndpointConfig {
         userPrimary: String?,
         userFallback: String?,
         userImage: String?,
-        remoteValues: Map<String, String?> = emptyMap()
+        remoteValues: Map<String, String?> = emptyMap(),
+        userApiKey: String? = null
     ): AiEndpointConfigState {
         val cleanUserPrimary = sanitizeModelName(userPrimary)
         val cleanUserFallback = sanitizeModelName(userFallback)
         val cleanUserImage = sanitizeModelName(userImage)
+        val cleanUserApiKey = sanitizeApiKey(userApiKey)
 
         val cleanRemotePrimary = sanitizeModelName(remoteValues[RC_KEY_PRIMARY_MODEL])
         val cleanRemoteFallback = sanitizeModelName(remoteValues[RC_KEY_FALLBACK_MODEL])
@@ -133,6 +156,7 @@ object AiModelEndpointConfig {
             userPrimaryOverride = cleanUserPrimary.orEmpty(),
             userFallbackOverride = cleanUserFallback.orEmpty(),
             userImageOverride = cleanUserImage.orEmpty(),
+            userCustomApiKey = cleanUserApiKey.orEmpty(),
             remotePrimaryModel = cleanRemotePrimary,
             remoteFallbackModel = cleanRemoteFallback,
             remoteImageModel = cleanRemoteImage,
@@ -161,20 +185,20 @@ class AiModelEndpointManager(context: Context) {
             userPrimary = prefs.getString(AiModelEndpointConfig.PREF_USER_PRIMARY_MODEL, null),
             userFallback = prefs.getString(AiModelEndpointConfig.PREF_USER_FALLBACK_MODEL, null),
             userImage = prefs.getString(AiModelEndpointConfig.PREF_USER_IMAGE_MODEL, null),
-            remoteValues = remoteCache
+            remoteValues = remoteCache,
+            userApiKey = prefs.getString(AiModelEndpointConfig.PREF_USER_CUSTOM_API_KEY, null)
         )
     }
 
     /**
-     * Validates and persists user model overrides.
+     * Validates and persists user model overrides and optional custom Gemini API key.
      * Blank inputs clear that slot's override so it falls back to Remote Config / Built-in Default.
-     * If a non-blank input matches the underlying Remote Config / Built-in Default and no override was
-     * previously stored, it stays unpinned so future Remote Config updates still apply seamlessly.
      */
     fun saveUserOverrides(
         primaryInput: String,
         fallbackInput: String,
-        imageInput: String
+        imageInput: String,
+        customApiKeyInput: String? = null
     ): AiEndpointConfigState {
         val current = _configState.value
 
@@ -196,6 +220,20 @@ class AiModelEndpointManager(context: Context) {
             }
         }
 
+        val nextCustomKey: String? = if (customApiKeyInput != null) {
+            val trimmedKey = customApiKeyInput.trim()
+            if (trimmedKey.isEmpty()) {
+                null
+            } else {
+                AiModelEndpointConfig.sanitizeApiKey(trimmedKey)
+                    ?: throw IllegalArgumentException(
+                        "Format Custom Gemini API Key tidak valid (16–128 karakter tanpa spasi)."
+                    )
+            }
+        } else {
+            current.userCustomApiKey.ifBlank { null }
+        }
+
         val basePrimary = current.remotePrimaryModel ?: AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL
         val baseFallback = current.remoteFallbackModel ?: AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL
         val baseImage = current.remoteImageModel ?: AiModelEndpointConfig.DEFAULT_IMAGE_MODEL
@@ -213,6 +251,9 @@ class AiModelEndpointManager(context: Context) {
 
             if (nextImage != null) putString(AiModelEndpointConfig.PREF_USER_IMAGE_MODEL, nextImage)
             else remove(AiModelEndpointConfig.PREF_USER_IMAGE_MODEL)
+
+            if (nextCustomKey != null) putString(AiModelEndpointConfig.PREF_USER_CUSTOM_API_KEY, nextCustomKey)
+            else remove(AiModelEndpointConfig.PREF_USER_CUSTOM_API_KEY)
         }.apply()
 
         return computeCurrentState().also { _configState.value = it }
@@ -223,6 +264,7 @@ class AiModelEndpointManager(context: Context) {
             .remove(AiModelEndpointConfig.PREF_USER_PRIMARY_MODEL)
             .remove(AiModelEndpointConfig.PREF_USER_FALLBACK_MODEL)
             .remove(AiModelEndpointConfig.PREF_USER_IMAGE_MODEL)
+            .remove(AiModelEndpointConfig.PREF_USER_CUSTOM_API_KEY)
             .apply()
         return computeCurrentState().also { _configState.value = it }
     }

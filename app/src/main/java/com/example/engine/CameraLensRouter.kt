@@ -116,7 +116,11 @@ data class CapturedLensMetadata(
     val focal35mm: Int,
     val rawFocalMm: Float,
     val fNumber: Float,
-    val zoomLabel: String
+    val zoomLabel: String,
+    val iso: Int = 100,
+    val shutterSpeed: String = "1/160s",
+    val rawExposureTimeSec: String = "0.00625",
+    val cameraId: String = "0"
 )
 
 /**

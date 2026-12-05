@@ -1,11 +1,13 @@
 package com.example.model
 
+import androidx.annotation.Keep
 import kotlin.math.PI
 import kotlin.math.cos
 
 const val SPECTRAL_BAND_COUNT = 12
 const val LEGACY_BAND_COUNT = 6
 
+@Keep
 enum class CameraBrandSystem(val displayName: String, val badgeCode: String) {
     LEICA("Leica", "LEICA"),
     RICOH_GR("Ricoh GR", "RICOH"),
@@ -24,11 +26,13 @@ enum class CameraBrandSystem(val displayName: String, val badgeCode: String) {
     }
 }
 
+@Keep
 enum class PipelineSourceType(val label: String) {
     INTERNAL_LOCKED_CAMERA("Kamera Internal Locked-ISP"),
     EXTERNAL_GALLERY_APP("Aplikasi Kamera Eksternal")
 }
 
+@Keep
 enum class SubLensCategory(
     val label: String,
     val shortTag: String,
@@ -48,6 +52,7 @@ enum class SubLensCategory(
     }
 }
 
+@Keep
 enum class LightingBucket(val label: String, val shortCode: String) {
     DAYLIGHT("Siang Terang", "DAY"),
     WARM_INDOOR("Hangat / Indoor", "WARM"),
@@ -55,6 +60,7 @@ enum class LightingBucket(val label: String, val shortCode: String) {
     LOW_LIGHT("Malam / Low-Light", "NIGHT")
 }
 
+@Keep
 enum class SensorTextureType(val label: String) {
     LEICA_FINE_CMOS("Leica Fine Luminance CMOS"),
     FUJI_XTRANS_6X6("Fujifilm 6x6 Aperiodic X-Trans"),
@@ -90,10 +96,45 @@ enum class SensorTextureType(val label: String) {
 
 typealias MicroTextureType = SensorTextureType
 
+@Keep
 enum class CameraAspectMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
     CLASSIC_3_2("3:2 Rangefinder", 3f, 2f),
     NATIVE_4_3("4:3 Medium", 4f, 3f),
     XPAN_65_24("65:24 XPan", 65f, 24f)
+}
+
+@Keep
+enum class ExportJpegQuality(
+    val quality: Int,
+    val shortLabel: String,
+    val settingsLabel: String
+) {
+    COMPACT_85(85, "Ringkas 85%", "Ringkas 85%"),
+    IDEAL_92(92, "Ideal 92%", "Ideal 92% [Default]"),
+    MASTER_98(98, "Master Cetak 98%", "Master Cetak 98%");
+
+    companion object {
+        val DEFAULT = IDEAL_92
+
+        fun fromQualityInt(rawQuality: Int): ExportJpegQuality = when {
+            rawQuality <= 88 -> COMPACT_85
+            rawQuality >= 96 -> MASTER_98
+            else -> IDEAL_92
+        }
+    }
+}
+
+@Keep
+enum class CameraFlashMode(val label: String) {
+    OFF("OFF"),
+    AUTO("AUTO"),
+    ON("ON");
+
+    fun next(): CameraFlashMode = when (this) {
+        OFF -> AUTO
+        AUTO -> ON
+        ON -> OFF
+    }
 }
 
 /**
@@ -103,6 +144,7 @@ enum class CameraAspectMode(val label: String, val ratioWidth: Float, val ratioH
  * built-in profiles and legacy .gclab vaults remain 100% compatible while separating
  * Leica vermilion (~28°) and yellow-amber (~75°) cleanly from human skin (~48°-58°).
  */
+@Keep
 data class BandHslShift(
     val hueDeg: FloatArray = FloatArray(SPECTRAL_BAND_COUNT),
     val satScale: FloatArray = FloatArray(SPECTRAL_BAND_COUNT) { 1f },
@@ -185,6 +227,7 @@ data class BandHslShift(
     }
 }
 
+@Keep
 data class EditSliders(
     val intensity: Float = 1.0f,
     val opticalPopDeDigitalize: Float = 0.72f,
@@ -198,6 +241,7 @@ data class EditSliders(
     val applySignatureTaste: Boolean = false
 )
 
+@Keep
 data class ExifInspectionResult(
     val make: String,
     val model: String,
@@ -215,7 +259,9 @@ data class ExifInspectionResult(
     val rawExposureTimeSec: String = "",
     val dateTimeOriginal: String = "",
     val imageWidthPx: Int = 0,
-    val imageHeightPx: Int = 0
+    val imageHeightPx: Int = 0,
+    val hasRawCameraMakeOrModel: Boolean = true,
+    val digitalZoomRatio: Float = 1.0f
 ) {
     val estimatedMegapixels: Float
         get() = if (imageWidthPx > 0 && imageHeightPx > 0) {
@@ -225,6 +271,7 @@ data class ExifInspectionResult(
         }
 }
 
+@Keep
 data class ImageOpticalStats(
     val oklabMeanL: Float,
     val oklabStdL: Float,

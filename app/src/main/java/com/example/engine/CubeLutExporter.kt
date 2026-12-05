@@ -93,13 +93,14 @@ object CubeLutExporter {
         gridSize: Int
     ) {
         val taste = if (sliders.applySignatureTaste && personalTaste != null) personalTaste else null
+        // Pure neutral D65 white-point reference: ignore transient per-photo EXIF lighting/sub-lens cast
         val params = SixStageOpticalEngine.resolveOpticalParams(
             width = 4000,
             height = 2667,
             sourceDna = sourceDna,
             targetDna = targetDna,
             sliders = sliders,
-            exifInfo = exifInfo,
+            exifInfo = null,
             taste = taste,
             capabilities = null,
             preferGpu = false

@@ -1,21 +1,43 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ==============================================================================
+# G-ColorLab Production R8 / ProGuard Hardening Rules (5+ Year Longevity)
+# ==============================================================================
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# 1. Room v2 Database, Entities, and DAOs
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class com.example.data.** { *; }
+-keep @androidx.room.Dao interface com.example.data.** { *; }
+-keep class com.example.data.*_Impl { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# 2. Core Domain & Enum Serialization (Vault .gclab + Optical Engine)
+-keepclassmembers enum com.example.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keep class com.example.ai.** { *; }
+
+# 3. Firebase AI Logic, App Check, & Reflective Firebase Remote Config Bridge
+-keep class com.google.firebase.ai.** { *; }
+-keep class com.google.firebase.appcheck.** { *; }
+-keep class com.google.firebase.remoteconfig.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-dontwarn com.google.firebase.remoteconfig.**
+
+# 4. Kotlinx Serialization & Coroutines
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class ** {
+    @kotlinx.serialization.Serializable <fields>;
+}
+-keepclassmembers class ** {
+    public static ** Companion;
+    public ** serializer();
+}
+
+# 5. CameraX & Camera2 Interop + ExifInterface
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+-keep class android.media.ExifInterface { *; }

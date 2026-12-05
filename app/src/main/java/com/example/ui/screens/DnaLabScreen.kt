@@ -28,12 +28,15 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Science
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -49,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +77,7 @@ import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.LightingBucket
 import com.example.model.PipelineSourceType
+import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
 import com.example.viewmodel.CalibrationUiState
 import com.example.viewmodel.DnaLabSubTab
@@ -96,11 +101,26 @@ fun DnaLabScreen(
     onCalibrateDetectedGroup: (SampleCameraGroup) -> Unit,
     onPickTargetReferenceSamples: (List<Uri>, CameraBrandSystem, String, String?) -> Unit,
     onCancelCalibration: () -> Unit = {},
-    onDeleteCustomTarget: (String) -> Unit
+    onCreateCustomTargetSlot: (String, CameraBrandSystem, SensorTextureType, Boolean, (TargetCameraDnaEntity) -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onDeleteCustomTarget: (String) -> Unit,
+    onDeleteExternalSource: (Long) -> Unit = {},
+    onResetTargetToFactory: (String) -> Unit = {},
+    onResetSourceToFactory: (Long) -> Unit = {}
 ) {
     var refBrand by rememberSaveable { mutableStateOf(CameraBrandSystem.LEICA) }
     var refCustomName by rememberSaveable { mutableStateOf("") }
     var enrichExistingTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    var showCreateSlotDialog by rememberSaveable { mutableStateOf(false) }
+    var newSlotName by rememberSaveable { mutableStateOf("") }
+    var newSlotBrand by rememberSaveable { mutableStateOf(CameraBrandSystem.LEICA) }
+    var newSlotTexture by rememberSaveable { mutableStateOf(SensorTextureType.LEICA_FINE_CMOS) }
+    var newSlotMono by rememberSaveable { mutableStateOf(false) }
+
+    var pendingDeleteTarget by remember { mutableStateOf<TargetCameraDnaEntity?>(null) }
+    var pendingResetTarget by remember { mutableStateOf<TargetCameraDnaEntity?>(null) }
+    var pendingDeleteSource by remember { mutableStateOf<SourceSensorDnaEntity?>(null) }
+    var pendingResetSource by remember { mutableStateOf<SourceSensorDnaEntity?>(null) }
 
     val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
 
@@ -116,6 +136,205 @@ fun DnaLabScreen(
         if (uris.isNotEmpty()) {
             onPickTargetReferenceSamples(uris, refBrand, refCustomName, enrichExistingTargetId)
         }
+    }
+
+    if (showCreateSlotDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateSlotDialog = false },
+            title = { Text("Buat Profil Kamera / Film Baru") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Slot baru dibuat bersih (0 sampel). Saat batch foto referensi pertama dimasukkan, kurva Oklab & 12-pita dihitung 100% murni dari foto Anda.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = newSlotName,
+                        onValueChange = { newSlotName = it },
+                        label = { Text("Nama Profil (mis. Leica M6 Portra / Nikon FM2)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dialog_new_target_name_input")
+                    )
+                    Text(
+                        text = "Sistem Kamera / Emulsi:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(CameraBrandSystem.entries, key = { it.name }) { b ->
+                            FilterChip(
+                                selected = newSlotBrand == b,
+                                onClick = {
+                                    newSlotBrand = b
+                                    newSlotTexture = SensorTextureType.defaultForBrand(b)
+                                    if (b == CameraBrandSystem.ILFORD) newSlotMono = true
+                                },
+                                label = { Text(b.displayName) }
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Topologi Mikro-Tekstur (Stage 6):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(SensorTextureType.entries, key = { it.name }) { tex ->
+                            FilterChip(
+                                selected = newSlotTexture == tex,
+                                onClick = { newSlotTexture = tex },
+                                label = { Text(tex.label) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !newSlotMono,
+                            onClick = { newSlotMono = false },
+                            label = { Text("Warna (Color)") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = newSlotMono,
+                            onClick = { newSlotMono = true },
+                            label = { Text("Monokrom (B&W)") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onCreateCustomTargetSlot(
+                            newSlotName,
+                            newSlotBrand,
+                            newSlotTexture,
+                            newSlotMono
+                        ) { created ->
+                            refBrand = CameraBrandSystem.fromVaultOrFallback(created.brandSystem)
+                            enrichExistingTargetId = created.id
+                        }
+                        newSlotName = ""
+                        showCreateSlotDialog = false
+                    },
+                    modifier = Modifier.testTag("dialog_confirm_create_slot_btn")
+                ) {
+                    Text("Buat Profil")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateSlotDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    pendingDeleteTarget?.let { tgt ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTarget = null },
+            title = { Text("Hapus Profil Kustom?") },
+            text = {
+                Text("Profil '${tgt.name}' (${tgt.referenceSampleCount} sampel referensi) akan dihapus permanen dari perangkat.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (enrichExistingTargetId == tgt.id) enrichExistingTargetId = null
+                        onDeleteCustomTarget(tgt.id)
+                        pendingDeleteTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTarget = null }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    pendingResetTarget?.let { tgt ->
+        AlertDialog(
+            onDismissRequest = { pendingResetTarget = null },
+            title = { Text("Reset ke Kalibrasi Pabrik?") },
+            text = {
+                Text(
+                    "Seluruh hasil pelatihan pengguna (${tgt.referenceSampleCount} sampel) pada '${tgt.name}' akan dikosongkan menjadi 0 sampel dan kurva optik dikembalikan ke standar pabrik."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onResetTargetToFactory(tgt.id)
+                    pendingResetTarget = null
+                }) {
+                    Text("Reset Pabrik")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingResetTarget = null }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    pendingDeleteSource?.let { src ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSource = null },
+            title = { Text("Hapus Profil Kamera Eksternal?") },
+            text = {
+                Text("Profil '${src.profileName}' (${src.sampleCount} sampel) akan dihapus permanen.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteExternalSource(src.id)
+                        pendingDeleteSource = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSource = null }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    pendingResetSource?.let { src ->
+        AlertDialog(
+            onDismissRequest = { pendingResetSource = null },
+            title = { Text("Reset ke Kalibrasi Pabrik?") },
+            text = {
+                Text(
+                    "Data empiris '${src.profileName}' (${src.sampleCount} sampel) akan dikembalikan ke baseline awal (0 sampel) siap untuk pelatihan baru 100% murni."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onResetSourceToFactory(src.id)
+                    pendingResetSource = null
+                }) {
+                    Text("Reset Pabrik")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingResetSource = null }) {
+                    Text("Batal")
+                }
+            }
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -447,8 +666,15 @@ fun DnaLabScreen(
                 // List of Learned Source Sensor DNA Profiles
                 items(sourceProfiles, key = { it.id }) { src ->
                     val isSelected = src.id == selectedSourceId
+                    val isInternalPipeline = src.pipelineType == PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
+                    val canDeleteExternal = !isInternalPipeline && !src.isActiveDefault && !isSelected
                     val lensCounts = parseCountsMap(src.lensOffsetsJson)
                     val lightCounts = parseCountsMap(src.lightingBucketsJson)
+                    val stateLabel = if (src.sampleCount <= 0) {
+                        "PRIOR PABRIK (0 SAMPEL)"
+                    } else {
+                        "EMPIRIS MURNI (${src.sampleCount} SAMPEL)"
+                    }
 
                     Card(
                         modifier = Modifier
@@ -471,22 +697,47 @@ fun DnaLabScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (src.pipelineType == PipelineSourceType.INTERNAL_LOCKED_CAMERA.name) {
-                                            "LOCKED-ISP 1-DATABASE PIPELINE"
+                                        text = if (isInternalPipeline) {
+                                            "LOCKED-ISP 1-DATABASE • $stateLabel"
                                         } else {
-                                            "AUTO-EXIF EXTERNAL PIPELINE"
+                                            "AUTO-EXIF EXTERNAL • $stateLabel"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
                                     Text(src.profileName, style = MaterialTheme.typography.titleMedium)
                                 }
-                                if (isSelected) {
-                                    Icon(
-                                        Icons.Filled.CheckCircle,
-                                        contentDescription = "Profil Sumber Aktif",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (isSelected) {
+                                        Icon(
+                                            Icons.Filled.CheckCircle,
+                                            contentDescription = "Profil Sumber Aktif",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { pendingResetSource = src },
+                                        modifier = Modifier.testTag("btn_reset_source_${src.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.RestartAlt,
+                                            contentDescription = "Reset ke kalibrasi pabrik",
+                                            tint = MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                    if (canDeleteExternal) {
+                                        IconButton(
+                                            onClick = { pendingDeleteSource = src },
+                                            modifier = Modifier.testTag("btn_delete_source_${src.id}")
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.DeleteOutline,
+                                                contentDescription = "Hapus profil kamera eksternal",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -531,7 +782,7 @@ fun DnaLabScreen(
                     }
                 }
             } else {
-                // TAB 2: TARGET CAMERA REFERENCE LAB (Learn from real Leica / Fuji / Ricoh / Hasselblad photos)
+                // TAB 2: TARGET CAMERA REFERENCE LAB (Learn from real Leica / Fuji / Ricoh / Hasselblad / Analog Film photos)
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -539,39 +790,64 @@ fun DnaLabScreen(
                         shape = MaterialTheme.shapes.large
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Filled.Science,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Target Camera Reference Lab",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Science,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Target Camera Reference Lab",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        newSlotBrand = refBrand
+                                        newSlotTexture = SensorTextureType.defaultForBrand(refBrand)
+                                        newSlotMono = (refBrand == CameraBrandSystem.ILFORD)
+                                        showCreateSlotDialog = true
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("btn_create_new_target_slot")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Add,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        "+ Buat Profil Kamera/Film Baru",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Masukkan hingga $safeMaxPickItems foto sampel asli kamera Leica, Ricoh GR, Fujifilm, Hasselblad, atau scan emulsi Kodak & Ilford sekaligus. G-ColorLab menyuling statistik Oklab 12-pita & medoid adegan menjadi DNA Target abadi.",
+                                text = "Pilih hingga $safeMaxPickItems foto referensi asli. Profil dengan 0 sampel otomatis dilatih 100% empiris murni pada batch pertama, lalu terakumulasi pada batch berikutnya.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
                             Spacer(modifier = Modifier.height(12.dp))
-                            val referenceBrands = remember {
-                                listOf(
-                                    CameraBrandSystem.LEICA,
-                                    CameraBrandSystem.RICOH_GR,
-                                    CameraBrandSystem.FUJIFILM,
-                                    CameraBrandSystem.HASSELBLAD,
-                                    CameraBrandSystem.KODAK,
-                                    CameraBrandSystem.ILFORD
-                                )
-                            }
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(referenceBrands, key = { it.name }) { brand ->
+                                items(CameraBrandSystem.entries, key = { it.name }) { brand ->
                                     FilterChip(
                                         selected = refBrand == brand,
                                         onClick = {
@@ -590,24 +866,33 @@ fun DnaLabScreen(
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
-                            val matchingBuiltIns = targetProfiles.filter { it.brandSystem == refBrand.name }
+                            val matchingTargets = targetProfiles.filter { it.brandSystem == refBrand.name }
                             Text(
-                                text = "Mode Pembelajaran Referensi:",
+                                text = "Target Pelatihan Referensi:",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.secondary
                             )
                             Spacer(modifier = Modifier.height(6.dp))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChip(
-                                    selected = enrichExistingTargetId == null,
-                                    onClick = { enrichExistingTargetId = null },
-                                    label = { Text("+ Buat Profil Referensi Baru") }
-                                )
-                                matchingBuiltIns.take(3).forEach { target ->
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                item(key = "create_inline_ref") {
+                                    FilterChip(
+                                        selected = enrichExistingTargetId == null,
+                                        onClick = { enrichExistingTargetId = null },
+                                        label = { Text("+ Ekstrak Cepat Profil Baru") },
+                                        modifier = Modifier.height(48.dp)
+                                    )
+                                }
+                                items(matchingTargets, key = { it.id }) { target ->
+                                    val sampleTag = if (target.referenceSampleCount <= 0) {
+                                        "0 sampel"
+                                    } else {
+                                        "${target.referenceSampleCount} sampel"
+                                    }
                                     FilterChip(
                                         selected = enrichExistingTargetId == target.id,
                                         onClick = { enrichExistingTargetId = target.id },
-                                        label = { Text("Perkaya ${target.name}") }
+                                        label = { Text("Latih ${target.name} ($sampleTag)") },
+                                        modifier = Modifier.height(48.dp)
                                     )
                                 }
                             }
@@ -626,6 +911,7 @@ fun DnaLabScreen(
                             }
 
                             Spacer(modifier = Modifier.height(12.dp))
+                            val selectedTargetForTraining = targetProfiles.firstOrNull { it.id == enrichExistingTargetId }
                             Button(
                                 onClick = {
                                     targetRefMultiPicker.launch(
@@ -641,10 +927,13 @@ fun DnaLabScreen(
                                 Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (enrichExistingTargetId == null) {
-                                        "Pilih Batch Foto ${refBrand.displayName} (≤$safeMaxPickItems) & Ekstrak DNA"
-                                    } else {
-                                        "Tambah Batch Sampel (≤$safeMaxPickItems) ke Profil Ini"
+                                    text = when {
+                                        selectedTargetForTraining == null ->
+                                            "Pilih Batch Foto ${refBrand.displayName} (≤$safeMaxPickItems) & Ekstrak DNA"
+                                        selectedTargetForTraining.referenceSampleCount <= 0 ->
+                                            "Latih 100% Empiris '${selectedTargetForTraining.name}' (≤$safeMaxPickItems Foto)"
+                                        else ->
+                                            "Tambah Batch Kumulatif ke '${selectedTargetForTraining.name}' (≤$safeMaxPickItems)"
                                     }
                                 )
                             }
@@ -654,6 +943,11 @@ fun DnaLabScreen(
 
                 // Existing Target Camera DNA Database List
                 items(targetProfiles, key = { it.id }) { tgt ->
+                    val statusBadge = if (tgt.referenceSampleCount <= 0) {
+                        if (tgt.isBuiltIn) "KALIBRASI PABRIK (0 SAMPEL)" else "SLOT KOSONG SIAP LATIH (0 SAMPEL)"
+                    } else {
+                        "EMPIRIS MURNI (${tgt.referenceSampleCount} SAMPEL)"
+                    }
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -667,7 +961,7 @@ fun DnaLabScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${tgt.brandSystem} • ${tgt.referenceSampleCount} SAMPEL REFERENSI",
+                                        text = "${tgt.brandSystem} • $statusBadge",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
@@ -678,13 +972,30 @@ fun DnaLabScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                if (!tgt.isBuiltIn) {
-                                    IconButton(onClick = { onDeleteCustomTarget(tgt.id) }) {
-                                        Icon(
-                                            Icons.Filled.DeleteOutline,
-                                            contentDescription = "Hapus profil kustom",
-                                            tint = MaterialTheme.colorScheme.error
-                                        )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (tgt.isBuiltIn || tgt.referenceSampleCount > 0) {
+                                        IconButton(
+                                            onClick = { pendingResetTarget = tgt },
+                                            modifier = Modifier.testTag("btn_reset_target_${tgt.id}")
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.RestartAlt,
+                                                contentDescription = "Reset ke kalibrasi pabrik",
+                                                tint = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                    }
+                                    if (!tgt.isBuiltIn) {
+                                        IconButton(
+                                            onClick = { pendingDeleteTarget = tgt },
+                                            modifier = Modifier.testTag("btn_delete_target_${tgt.id}")
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.DeleteOutline,
+                                                contentDescription = "Hapus profil kustom",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
                             }

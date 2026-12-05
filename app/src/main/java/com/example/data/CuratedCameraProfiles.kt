@@ -265,7 +265,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.LEICA_FINE_CMOS.name,
             defaultGrain = 0.26f,
             skinProtectionDefault = 0.92f,
-            referenceSampleCount = 120,
+            referenceSampleCount = 0,
             sortOrder = 1,
             aiOpticalNotes = "Kurva Summilux M-Series 12-Spektrum: meredam halo tepi HP sambil memisahkan vermilion Leica (~28°) dari kulit natural (~52°)."
         ),
@@ -314,7 +314,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.LEICA_FINE_CMOS.name,
             defaultGrain = 0.30f,
             skinProtectionDefault = 0.90f,
-            referenceSampleCount = 95,
+            referenceSampleCount = 0,
             sortOrder = 2,
             aiOpticalNotes = "Tonalitas Leica Q3 Contemporary: pemisahan subjek halus dengan palet urban terkendali."
         ),
@@ -344,7 +344,7 @@ object CuratedCameraProfiles {
             defaultGrain = 0.36f,
             skinProtectionDefault = 0.80f,
             isMonochrome = true,
-            referenceSampleCount = 110,
+            referenceSampleCount = 0,
             sortOrder = 3,
             aiOpticalNotes = "Bobot spektral filter kuning-oranye optik: mencerahkan kulit & meredupkan langit biru secara dramatis."
         ),
@@ -397,7 +397,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.RICOH_SLIDE_GRIT.name,
             defaultGrain = 0.38f,
             skinProtectionDefault = 0.84f,
-            referenceSampleCount = 135,
+            referenceSampleCount = 0,
             sortOrder = 4,
             aiOpticalNotes = "Karakter lensa wide 28mm Ricoh GR: vinyet optik pre-curve memadatkan saturasi langit & sudut jalanan."
         ),
@@ -445,7 +445,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.RICOH_SLIDE_GRIT.name,
             defaultGrain = 0.40f,
             skinProtectionDefault = 0.88f,
-            referenceSampleCount = 88,
+            referenceSampleCount = 0,
             sortOrder = 5,
             aiOpticalNotes = "Rentang dinamis cetak negatif dengan highlight keemasan lembut dan tekstur jalanan natural."
         ),
@@ -475,7 +475,7 @@ object CuratedCameraProfiles {
             defaultGrain = 0.68f,
             skinProtectionDefault = 0.70f,
             isMonochrome = true,
-            referenceSampleCount = 92,
+            referenceSampleCount = 0,
             sortOrder = 6,
             aiOpticalNotes = "Kontras dramatis Daido-style dengan struktur grain film pushed Tri-X 1600."
         ),
@@ -526,7 +526,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.FUJI_XTRANS_6X6.name,
             defaultGrain = 0.44f,
             skinProtectionDefault = 0.88f,
-            referenceSampleCount = 150,
+            referenceSampleCount = 0,
             sortOrder = 7,
             aiOpticalNotes = "Cross-talk X-Trans Classic Chrome: menekan kuning/hijau neon HP menjadi warna editorial tenang."
         ),
@@ -579,7 +579,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.FUJI_XTRANS_6X6.name,
             defaultGrain = 0.48f,
             skinProtectionDefault = 0.86f,
-            referenceSampleCount = 160,
+            referenceSampleCount = 0,
             sortOrder = 8,
             aiOpticalNotes = "True 3D Luminance-Chroma Cross-Talk 12-Pita: hijau gelap bergeser ke cyan dingin, sorotan berpendar hangat."
         ),
@@ -628,7 +628,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.FUJI_XTRANS_6X6.name,
             defaultGrain = 0.30f,
             skinProtectionDefault = 0.94f,
-            referenceSampleCount = 105,
+            referenceSampleCount = 0,
             sortOrder = 9,
             aiOpticalNotes = "Saturasi dalam Velvia 50 dengan 3D Skin Ellipsoid aktif agar wajah tetap natural di tengah lanskap hidup."
         ),
@@ -658,7 +658,7 @@ object CuratedCameraProfiles {
             defaultGrain = 0.34f,
             skinProtectionDefault = 0.82f,
             isMonochrome = true,
-            referenceSampleCount = 98,
+            referenceSampleCount = 0,
             sortOrder = 10,
             aiOpticalNotes = "Kurva grain non-linear Acros: bersih berkilau di highlight, bertekstur perak organik di midtone."
         ),
@@ -709,7 +709,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.HASSELBLAD_PURE_16BIT.name,
             defaultGrain = 0.14f,
             skinProtectionDefault = 0.96f,
-            referenceSampleCount = 140,
+            referenceSampleCount = 0,
             sortOrder = 11,
             aiOpticalNotes = "Transisi gradasi 16-bit medium format: menghilangkan clipping kuning pada kulit terang & awan."
         ),
@@ -756,7 +756,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.HASSELBLAD_PURE_16BIT.name,
             defaultGrain = 0.24f,
             skinProtectionDefault = 0.94f,
-            referenceSampleCount = 115,
+            referenceSampleCount = 0,
             sortOrder = 12,
             aiOpticalNotes = "Karakter optik Hasselblad XPan 45mm: lebar pandang sinematik dengan highlight roll-off seluloid medium format."
         ),
@@ -813,7 +813,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.KODAK_PORTRA_TGRAIN.name,
             defaultGrain = 0.28f,
             skinProtectionDefault = 0.96f,
-            referenceSampleCount = 175,
+            referenceSampleCount = 0,
             sortOrder = 13,
             aiOpticalNotes = "Emulsi Kodak Vision3 / Portra 400 T-Grain: latitude highlight ekstra lebar dengan rona kulit pastel-organik."
         ),
@@ -867,7 +867,7 @@ object CuratedCameraProfiles {
             microTextureType = SensorTextureType.KODAK_GOLD_HALIDE.name,
             defaultGrain = 0.38f,
             skinProtectionDefault = 0.90f,
-            referenceSampleCount = 145,
+            referenceSampleCount = 0,
             sortOrder = 14,
             aiOpticalNotes = "Coupler pewarna kuning-emas khas Kodak Gold 200 ASA dengan shadow toe amber-chocolate hangat."
         ),
@@ -912,9 +912,12 @@ object CuratedCameraProfiles {
             defaultGrain = 0.46f,
             skinProtectionDefault = 0.84f,
             isMonochrome = true,
-            referenceSampleCount = 160,
+            referenceSampleCount = 0,
             sortOrder = 15,
             aiOpticalNotes = "Sensitivitas panchromatic Ilford HP5 Plus 400 murni achromatic (kroma 0.000) dengan struktur grain perak kubik tajam."
         )
     )
+
+    fun findBuiltInTargetById(id: String): TargetCameraDnaEntity? =
+        builtInTargetProfiles().firstOrNull { it.id == id }
 }

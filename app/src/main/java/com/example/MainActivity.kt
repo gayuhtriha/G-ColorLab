@@ -1,13 +1,16 @@
 package com.example
 
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -45,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.engine.DeviceCapabilityResolver
+import com.example.engine.ShareIntentValidator
+import com.example.engine.VolumeShutterController
 import com.example.firebase.configureAppCheck
 import com.example.ui.screens.DarkroomEditorScreen
 import com.example.ui.screens.DnaLabScreen
@@ -55,6 +60,9 @@ import com.example.viewmodel.AppTab
 import com.example.viewmodel.GColorLabViewModel
 
 class MainActivity : ComponentActivity() {
+
+    private val appViewModel: GColorLabViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -71,6 +79,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        if (savedInstanceState == null) {
+            handleIncomingExternalIntent(intent)
+        }
+
         enableEdgeToEdge()
 
         setContent {
@@ -79,7 +91,44 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    GColorLabRootApp()
+                    GColorLabRootApp(viewModel = appViewModel)
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingExternalIntent(intent)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (VolumeShutterController.handleKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleIncomingExternalIntent(incoming: Intent?) {
+        if (incoming == null) return
+        when (incoming.action) {
+            VolumeShutterController.ACTION_OPEN_LOCKED_CAMERA -> {
+                appViewModel.selectTab(AppTab.LIVE_CAMERA)
+            }
+            VolumeShutterController.ACTION_OPEN_DARKROOM -> {
+                appViewModel.selectTab(AppTab.DARKROOM_EDITOR)
+            }
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                val safeUris = ShareIntentValidator.extractSafeSharedImageUris(
+                    context = this,
+                    intent = incoming,
+                    maxItems = ShareIntentValidator.MAX_SHARED_IMAGE_URIS
+                )
+                if (safeUris.isNotEmpty()) {
+                    appViewModel.loadPhotosIntoEditor(safeUris, openEditorTab = true)
+                } else {
+                    appViewModel.showExternalShareRejectedWarning()
                 }
             }
         }
@@ -239,7 +288,11 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onCalibrateDetectedGroup = viewModel::calibrateSourceGroup,
                             onPickTargetReferenceSamples = viewModel::calibrateTargetCameraReferences,
                             onCancelCalibration = viewModel::cancelCalibrationBatch,
-                            onDeleteCustomTarget = viewModel::deleteCustomTarget
+                            onCreateCustomTargetSlot = viewModel::createCustomTargetProfileSlot,
+                            onDeleteCustomTarget = viewModel::deleteCustomTarget,
+                            onDeleteExternalSource = viewModel::deleteExternalSourceProfile,
+                            onResetTargetToFactory = viewModel::resetTargetProfileToFactory,
+                            onResetSourceToFactory = viewModel::resetSourceProfileToFactory
                         )
 
                         AppTab.LIVE_CAMERA -> LockedIspCameraScreen(
@@ -283,6 +336,8 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onToggleGenerativeOutput = viewModel::toggleShowGenerative,
                             onSaveCustomRecipe = viewModel::saveCurrentAsCustomRecipe,
                             onExportMasterJpeg = viewModel::exportMasterPhotoToGallery,
+                            onExportCubeLut = viewModel::exportCubeLutToUri,
+                            onExportPanoramaCarousel = viewModel::exportPanoramaCarouselToGallery,
                             onDismissBanner = viewModel::clearEditorBanner
                         )
                     }

@@ -33,12 +33,27 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         if (existingTargets.isEmpty()) {
             dao.upsertTargetProfiles(builtIns)
         } else {
-            // Non-destructive incremental seeding: insert any newly added factory presets (e.g. Kodak/Ilford)
-            // while keeping existing user-enriched built-ins and custom recipes 100% untouched.
+            val builtInMap = builtIns.associateBy { it.id }
             val existingIds = existingTargets.map { it.id }.toSet()
             val missingBuiltIns = builtIns.filter { it.id !in existingIds }
             if (missingBuiltIns.isNotEmpty()) {
                 dao.upsertTargetProfiles(missingBuiltIns)
+            }
+            // Normalize any legacy untouched factory preset count (>0 with identical factory curve) to 0
+            // so the first real user training batch transitions 100% empirically.
+            val legacyUntouched = existingTargets.mapNotNull { row ->
+                val factory = builtInMap[row.id] ?: return@mapNotNull null
+                val untouchedCurve = row.isBuiltIn &&
+                    row.referenceSampleCount > 0 &&
+                    kotlin.math.abs(row.oklabMeanL - factory.oklabMeanL) < 1e-4f &&
+                    kotlin.math.abs(row.oklabStdL - factory.oklabStdL) < 1e-4f &&
+                    row.shadowHslJson == factory.shadowHslJson &&
+                    row.midtoneHslJson == factory.midtoneHslJson &&
+                    row.aiOpticalNotes == factory.aiOpticalNotes
+                if (untouchedCurve) row.copy(referenceSampleCount = 0) else null
+            }
+            if (legacyUntouched.isNotEmpty()) {
+                dao.upsertTargetProfiles(legacyUntouched)
             }
         }
         val existingSources = dao.getAllSourceProfilesOnce()
@@ -86,9 +101,10 @@ class GColorLabRepository(private val dao: GColorLabDao) {
     }
 
     /**
-     * Lifelong Cumulative Source DNA Merger (Universal Self-Calibrating ISP, Zero OEM Hardcoding):
-     * Merges 12-band spectral statistics, 3D Oklab skin bias, halo overshoot ratio, micro-variance deficit,
-     * and 4-category lens/lighting offsets without erasing prior knowledge.
+     * Deterministic Empirical State Machine for Source Sensor DNA (Zero Manual Toggle):
+     * - State 0 (sampleCount == 0): First real photo batch computes 100% pure empirical ISP neutralization
+     *   (oldW = 0f, sampleCount = batchSize) with zero factory-prior dilution.
+     * - State 1+ (sampleCount > 0): Subsequent batches merge cumulatively via Bayesian weighted average.
      */
     suspend fun mergeSourceCalibrationBatch(
         signatureKey: String,
@@ -115,160 +131,13 @@ class GColorLabRepository(private val dao: GColorLabDao) {
             }
         }
 
-        val addedCount = sampleStats.size
-        val prevCount = existing?.sampleCount ?: 0
-        val totalCount = prevCount + addedCount
-
-        // Weighted Bayesian-style blend: prior weight stabilizes small initial counts
-        val oldW = if (prevCount == 0) 1.2f else prevCount.toFloat()
-        val newW = addedCount.toFloat() * (if (aiResult != null) 1.35f else 1.0f)
-        val sumW = oldW + newW
-
-        val avgL = sampleStats.map { it.second.oklabMeanL }.average().toFloat()
-        val avgStdL = sampleStats.map { it.second.oklabStdL }.average().toFloat()
-        val avgA = sampleStats.map { it.second.oklabMeanA }.average().toFloat()
-        val avgB = sampleStats.map { it.second.oklabMeanB }.average().toFloat()
-        val avgHf = sampleStats.map { it.second.hfSharpnessIndex }.average().toFloat()
-        val avgSmooth = sampleStats.map { it.second.shadowSmoothness }.average().toFloat()
-        val avgHalo = sampleStats.map { it.second.haloOvershootIndex }.average().toFloat()
-        val avgMicroDeficit = sampleStats.map { it.second.microVarianceDeficit }.average().toFloat()
-        val avgSkinHue = sampleStats.map { OklabAndStatsAnalyzer.resolveSkinHueCenter(it.second.skinHueDeg) }
-            .average().toFloat()
-        val avgSkinChroma = sampleStats.map { it.second.skinChroma }.average().toFloat()
-        val avgSkinDeltaL = sampleStats.map { it.second.skinBiasDeltaL }.average().toFloat()
-        val avgSkinDeltaChroma = sampleStats.map { it.second.skinBiasDeltaChroma }.average().toFloat()
-
-        // Universal ISP Neutralization Biases relative to neutral optical anchor
-        val measuredWbTemp = (avgB - 0.016f).coerceIn(-0.28f, 0.28f) + (aiResult?.wbTempBiasDelta ?: 0f)
-        val measuredWbTint = (avgA - 0.010f).coerceIn(-0.25f, 0.25f) + (aiResult?.wbTintBiasDelta ?: 0f)
-        val measuredHdrShadow = ((avgL - 0.48f).coerceAtLeast(0f) * 1.2f + (0.24f - avgStdL).coerceAtLeast(0f))
-            .coerceIn(0.02f, 0.42f).let { base -> aiResult?.hdrShadowBias ?: base }
-        val measuredHdrHighlight = ((0.24f - avgStdL).coerceAtLeast(0f) * 1.3f)
-            .coerceIn(0.02f, 0.40f)
-        val measuredOversharpen = aiResult?.oversharpenSeverity ?: avgHf.coerceIn(0.08f, 0.92f)
-        val measuredPlasticity = aiResult?.denoisingSeverity ?: avgSmooth.coerceIn(0.08f, 0.90f)
-
-        val measuredHaloOvershoot = if (aiResult != null) {
-            (avgHalo * 0.60f + aiResult.haloOvershootSeverity * 0.40f).coerceIn(0.04f, 0.96f)
-        } else {
-            avgHalo.coerceIn(0.04f, 0.96f)
-        }
-        val measuredMicroDeficit = if (aiResult != null) {
-            (avgMicroDeficit * 0.65f + aiResult.microVarianceDeficit * 0.35f).coerceIn(0.04f, 0.94f)
-        } else {
-            avgMicroDeficit.coerceIn(0.04f, 0.94f)
-        }
-        val measuredSkinDeltaL = if (aiResult != null) {
-            (avgSkinDeltaL * 0.65f + aiResult.skinBiasDeltaL * 0.35f).coerceIn(-0.09f, 0.09f)
-        } else {
-            avgSkinDeltaL.coerceIn(-0.09f, 0.09f)
-        }
-        val measuredSkinDeltaChroma = if (aiResult != null) {
-            (avgSkinDeltaChroma * 0.65f + aiResult.skinBiasDeltaChroma * 0.35f).coerceIn(-0.035f, 0.035f)
-        } else {
-            avgSkinDeltaChroma.coerceIn(-0.035f, 0.035f)
-        }
-
-        val avgBandSat12 = FloatArray(SPECTRAL_BAND_COUNT) { band ->
-            val rawSat = sampleStats.map {
-                it.second.bandSaturationMean.getOrElse(band) { 0.10f }
-            }.average().toFloat()
-            val aiScale = aiResult?.bandExcessSaturation?.getOrNull(band) ?: 1.0f
-            ((rawSat / 0.105f).coerceIn(0.82f, 1.36f) * 0.55f + aiScale * 0.45f).coerceIn(0.80f, 1.40f)
-        }
-        val avgBandHue12 = FloatArray(SPECTRAL_BAND_COUNT) { band ->
-            val rawHue = sampleStats.map {
-                it.second.bandHueBiasDeg.getOrElse(band) { 0f }
-            }.average().toFloat()
-            val aiHue = aiResult?.bandHueSkewDeg?.getOrNull(band) ?: 0f
-            (rawHue * 0.5f + aiHue * 0.5f).coerceIn(-18f, 18f)
-        }
-
-        val prevChroma12 = parseSpectralCsv12(existing?.chromaBiasCsv, 1.0f)
-        val prevHue12 = parseSpectralCsv12(existing?.hueBiasCsv, 0.0f)
-        val mergedChroma12 = FloatArray(SPECTRAL_BAND_COUNT) { i ->
-            (prevChroma12[i] * oldW + avgBandSat12[i] * newW) / sumW
-        }
-        val mergedHue12 = FloatArray(SPECTRAL_BAND_COUNT) { i ->
-            (prevHue12[i] * oldW + avgBandHue12[i] * newW) / sumW
-        }
-
-        val lensJson = updateLensOffsetsJson(
-            existing?.lensOffsetsJson ?: CuratedCameraProfiles.defaultLensOffsetsJson(),
-            sampleStats
-        )
-        val lightJson = updateLightingBucketsJson(
-            existing?.lightingBucketsJson ?: CuratedCameraProfiles.defaultLightingBucketsJson(),
-            sampleStats
-        )
-
-        val coveredLenses = countNonZeroEntries(lensJson)
-        val coveredLights = countNonZeroEntries(lightJson)
-        val sampleProgress = min(
-            48,
-            (kotlin.math.ln(1.0 + totalCount.toDouble()) * 11.5).roundToInt() + min(16, totalCount / 3)
-        )
-        val maturity = min(
-            100,
-            20 + sampleProgress + coveredLenses * 6 + coveredLights * 4 + (if (aiResult != null) 8 else 0)
-        )
-
-        val base = existing ?: SourceSensorDnaEntity(
-            profileName = displayLabel,
-            pipelineType = if (isInternalPipeline) PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
-            else PipelineSourceType.EXTERNAL_GALLERY_APP.name,
-            exifSignatureKey = canonicalSig,
-            sampleCount = 0,
-            maturityScore = 20,
-            wbTempBias = measuredWbTemp,
-            wbTintBias = measuredWbTint,
-            hdrShadowLiftBias = measuredHdrShadow,
-            hdrHighlightCompBias = measuredHdrHighlight,
-            digitalOversharpenIndex = measuredOversharpen,
-            denoisingPlasticityIndex = measuredPlasticity,
-            chromaBiasCsv = formatCsvFloats(mergedChroma12),
-            hueBiasCsv = formatCsvFloats(mergedHue12),
-            lensOffsetsJson = lensJson,
-            lightingBucketsJson = lightJson,
-            skinHueCenterDeg = avgSkinHue,
-            skinChromaScale = (avgSkinChroma / OklabAndStatsAnalyzer.ANCHOR_SKIN_CHROMA).coerceIn(0.80f, 1.25f),
-            aiDistilledSummary = "",
-            isActiveDefault = existing?.isActiveDefault ?: false,
-            haloOvershootIndex = measuredHaloOvershoot,
-            microVarianceDeficit = measuredMicroDeficit,
-            skinBiasDeltaL = measuredSkinDeltaL,
-            skinBiasDeltaChroma = measuredSkinDeltaChroma
-        )
-
-        val prevSkinCenter = OklabAndStatsAnalyzer.resolveSkinHueCenter(base.skinHueCenterDeg)
-        val targetSkinChromaScale = (avgSkinChroma / OklabAndStatsAnalyzer.ANCHOR_SKIN_CHROMA).coerceIn(0.80f, 1.25f)
-
-        val summaryText = aiResult?.summaryIndonesian?.takeIf { it.isNotBlank() }
-            ?: "Terkalibrasi mandiri dari $totalCount sampel ($coveredLenses sub-lensa • $coveredLights kondisi cahaya)."
-
-        val updated = base.copy(
-            profileName = existing?.profileName ?: displayLabel,
-            exifSignatureKey = canonicalSig,
-            sampleCount = totalCount,
-            maturityScore = maturity,
-            wbTempBias = (base.wbTempBias * oldW + measuredWbTemp * newW) / sumW,
-            wbTintBias = (base.wbTintBias * oldW + measuredWbTint * newW) / sumW,
-            hdrShadowLiftBias = (base.hdrShadowLiftBias * oldW + measuredHdrShadow * newW) / sumW,
-            hdrHighlightCompBias = (base.hdrHighlightCompBias * oldW + measuredHdrHighlight * newW) / sumW,
-            digitalOversharpenIndex = (base.digitalOversharpenIndex * oldW + measuredOversharpen * newW) / sumW,
-            denoisingPlasticityIndex = (base.denoisingPlasticityIndex * oldW + measuredPlasticity * newW) / sumW,
-            chromaBiasCsv = formatCsvFloats(mergedChroma12),
-            hueBiasCsv = formatCsvFloats(mergedHue12),
-            lensOffsetsJson = lensJson,
-            lightingBucketsJson = lightJson,
-            skinHueCenterDeg = (prevSkinCenter * oldW + avgSkinHue * newW) / sumW,
-            skinChromaScale = (base.skinChromaScale * oldW + targetSkinChromaScale * newW) / sumW,
-            aiDistilledSummary = summaryText,
-            updatedAt = System.currentTimeMillis(),
-            haloOvershootIndex = (base.haloOvershootIndex * oldW + measuredHaloOvershoot * newW) / sumW,
-            microVarianceDeficit = (base.microVarianceDeficit * oldW + measuredMicroDeficit * newW) / sumW,
-            skinBiasDeltaL = (base.skinBiasDeltaL * oldW + measuredSkinDeltaL * newW) / sumW,
-            skinBiasDeltaChroma = (base.skinBiasDeltaChroma * oldW + measuredSkinDeltaChroma * newW) / sumW
+        val updated = mergeSourceBatchPure(
+            existing = existing,
+            canonicalSig = canonicalSig,
+            displayLabel = displayLabel,
+            isInternalPipeline = isInternalPipeline,
+            sampleStats = sampleStats,
+            aiResult = aiResult
         )
 
         val savedId = dao.upsertSourceProfile(updated)
@@ -277,10 +146,11 @@ class GColorLabRepository(private val dao: GColorLabDao) {
     }
 
     /**
-     * Scene-Normalized Target Camera Reference Lab Merger:
-     * Applies Oklab regularization (lambda in [0.30..0.45]) and global scene illumination de-biasing
-     * before extracting 12-band 3D Color Cross-Talk so night/tungsten reference samples never skew
-     * daylight white balance or exposure.
+     * Deterministic Empirical State Machine for Target Camera/Film DNA (Zero Manual Toggle):
+     * - State 0 (referenceSampleCount == 0 on built-in preset or empty custom slot): Replaces tonal curve,
+     *   Oklab moments, and 12-band cross-talk 100% empirically from the real reference batch (oldW = 0f,
+     *   with light numerical-stability regularization) and sets referenceSampleCount = batchSize.
+     * - State 1+ (referenceSampleCount > 0): Accumulates weighted averages across batches.
      */
     suspend fun mergeTargetReferenceBatch(
         targetIdToEnrich: String?,
@@ -289,159 +159,46 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         statsList: List<ImageOpticalStats>,
         aiResult: DistilledTargetAiResult?
     ): TargetCameraDnaEntity {
-        val rawAvgL = statsList.map { it.oklabMeanL }.average().toFloat()
-        val rawAvgStdL = statsList.map { it.oklabStdL }.average().toFloat()
-        val rawAvgA = statsList.map { it.oklabMeanA }.average().toFloat()
-        val avgStdA = statsList.map { it.oklabStdA }.average().toFloat()
-        val rawAvgB = statsList.map { it.oklabMeanB }.average().toFloat()
-        val avgStdB = statsList.map { it.oklabStdB }.average().toFloat()
-        val avgPop = statsList.map { it.mfPopIndex }.average().toFloat().coerceIn(0.45f, 0.92f)
-        val avgP05 = statsList.map { it.quantileP05 }.average().toFloat()
-        val avgP95 = statsList.map { it.quantileP95 }.average().toFloat()
-
         val existing = targetIdToEnrich?.let { dao.findTargetById(it) }
-        val lambda = (existing?.regularizationLambda ?: DEFAULT_REGULARIZATION_LAMBDA).coerceIn(0.30f, 0.45f)
-        val normDist = regularizeTargetDistribution(
-            rawMeanL = rawAvgL,
-            rawStdL = rawAvgStdL,
-            rawMeanA = rawAvgA,
-            rawMeanB = rawAvgB,
-            lambda = lambda
+        val saved = mergeTargetBatchPure(
+            existing = existing,
+            customName = customName,
+            brandSystem = brandSystem,
+            statsList = statsList,
+            aiResult = aiResult
         )
+        dao.upsertTargetProfile(saved)
+        return saved
+    }
 
-        val added = statsList.size
+    suspend fun createEmptyCustomTargetSlot(
+        name: String,
+        brandSystem: CameraBrandSystem,
+        textureType: SensorTextureType,
+        isMonochrome: Boolean
+    ): TargetCameraDnaEntity {
+        val slot = createCustomTargetSlotPure(
+            name = name,
+            brandSystem = brandSystem,
+            textureType = textureType,
+            isMonochrome = isMonochrome
+        )
+        dao.upsertTargetProfile(slot)
+        return slot
+    }
 
-        val defaultTexture = when (brandSystem) {
-            CameraBrandSystem.LEICA -> SensorTextureType.LEICA_FINE_CMOS
-            CameraBrandSystem.RICOH_GR -> SensorTextureType.RICOH_SLIDE_GRIT
-            CameraBrandSystem.FUJIFILM -> SensorTextureType.FUJI_XTRANS_6X6
-            CameraBrandSystem.HASSELBLAD -> SensorTextureType.HASSELBLAD_PURE_16BIT
-            CameraBrandSystem.KODAK -> SensorTextureType.KODAK_PORTRA_TGRAIN
-            CameraBrandSystem.ILFORD -> SensorTextureType.ILFORD_HP5_CUBIC_400
-            CameraBrandSystem.CUSTOM_USER -> SensorTextureType.LEICA_FINE_CMOS
-        }
+    suspend fun resetTargetProfileToFactory(id: String): TargetCameraDnaEntity? {
+        val existing = dao.findTargetById(id) ?: CuratedCameraProfiles.findBuiltInTargetById(id) ?: return null
+        val resetEntity = resetTargetToFactoryPure(existing)
+        dao.upsertTargetProfile(resetEntity)
+        return resetEntity
+    }
 
-        // Normalize P05/P95 relative to scene exposure deviation so dark night frames don't crush daytime shadows
-        val exposureShift = (rawAvgL - ANCHOR_TARGET_MEAN_L).coerceIn(-0.22f, 0.22f)
-        val debiasedP05 = (avgP05 - exposureShift * 0.45f).coerceIn(0.01f, 0.25f)
-        val debiasedP95 = (avgP95 - exposureShift * 0.45f).coerceIn(0.72f, 0.99f)
-
-        val derivedShadowToe = aiResult?.shadowToe
-            ?: ((0.12f - debiasedP05).coerceAtLeast(0.04f) * 2.2f).coerceIn(0.05f, 0.42f)
-        val derivedShoulder = aiResult?.highlightShoulder
-            ?: ((1.0f - debiasedP95) * 2.4f + 0.35f).coerceIn(0.40f, 0.82f)
-
-        if (existing != null) {
-            val oldW = existing.referenceSampleCount.coerceAtLeast(10).toFloat()
-            val newW = (added * 10).toFloat()
-            val sumW = oldW + newW
-
-            val oldShd = CuratedCameraProfiles.decodeBandHsl(existing.shadowHslJson).normalized12()
-            val oldMid = CuratedCameraProfiles.decodeBandHsl(existing.midtoneHslJson).normalized12()
-            val oldHi = CuratedCameraProfiles.decodeBandHsl(existing.highlightHslJson).normalized12()
-
-            val newShd = aiResult?.shadowHsl?.normalized12() ?: oldShd
-            val newMid = aiResult?.midtoneHsl?.normalized12() ?: oldMid
-            val newHi = aiResult?.highlightHsl?.normalized12() ?: oldHi
-
-            fun blendShift(a: BandHslShift, b: BandHslShift): BandHslShift = BandHslShift(
-                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.hueDeg[i] * oldW + b.hueDeg[i] * newW) / sumW },
-                satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.satScale[i] * oldW + b.satScale[i] * newW) / sumW },
-                lumOffset = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.lumOffset[i] * oldW + b.lumOffset[i] * newW) / sumW }
-            )
-
-            val updated = existing.copy(
-                oklabMeanL = (existing.oklabMeanL * oldW + normDist.meanL * newW) / sumW,
-                oklabStdL = (existing.oklabStdL * oldW + normDist.stdL * newW) / sumW,
-                oklabMeanA = (existing.oklabMeanA * oldW + normDist.meanA * newW) / sumW,
-                oklabStdA = (existing.oklabStdA * oldW + avgStdA.coerceIn(0.002f, 0.070f) * newW) / sumW,
-                oklabMeanB = (existing.oklabMeanB * oldW + normDist.meanB * newW) / sumW,
-                oklabStdB = (existing.oklabStdB * oldW + avgStdB.coerceIn(0.002f, 0.072f) * newW) / sumW,
-                shadowToe = (existing.shadowToe * oldW + derivedShadowToe * newW) / sumW,
-                highlightShoulder = (existing.highlightShoulder * oldW + derivedShoulder * newW) / sumW,
-                shadowHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldShd, newShd)),
-                midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldMid, newMid)),
-                highlightHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldHi, newHi)),
-                midFreqPopBoost = (existing.midFreqPopBoost * oldW + (aiResult?.midFreqPop ?: avgPop) * newW) / sumW,
-                referenceSampleCount = existing.referenceSampleCount + added,
-                aiOpticalNotes = aiResult?.opticalNotesIndonesian?.takeIf { it.isNotBlank() } ?: existing.aiOpticalNotes,
-                updatedAt = System.currentTimeMillis(),
-                regularizationLambda = normDist.effectiveLambda
-            )
-            dao.upsertTargetProfile(updated)
-            return updated
-        } else {
-            val newId = "ref_${brandSystem.name.lowercase(Locale.US)}_${System.currentTimeMillis()}"
-            val castMagnitude = kotlin.math.hypot(normDist.globalCastA, normDist.globalCastB)
-            val castDampening = (1f - (castMagnitude * 3.5f).coerceIn(0f, 0.45f))
-
-            val fallbackMid = BandHslShift(
-                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { idx ->
-                    val rawHue = statsList.map { it.bandHueBiasDeg.getOrElse(idx) { 0f } }.average().toFloat()
-                    (rawHue * castDampening).coerceIn(-16f, 16f)
-                },
-                satScale = FloatArray(SPECTRAL_BAND_COUNT) { idx ->
-                    val rawSat = statsList.map { it.bandSaturationMean.getOrElse(idx) { 0.10f } }.average().toFloat()
-                    val ratio = (rawSat / 0.105f).coerceIn(0.76f, 1.24f)
-                    1f + (ratio - 1f) * castDampening
-                }
-            )
-            val shdHsl = (aiResult?.shadowHsl ?: BandHslShift(
-                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> fallbackMid.hueDeg[i] * 0.9f },
-                satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (fallbackMid.satScale[i] * 0.95f).coerceIn(0.72f, 1.24f) }
-            )).normalized12()
-            val midHsl = (aiResult?.midtoneHsl ?: fallbackMid).normalized12()
-            val hiHsl = (aiResult?.highlightHsl ?: BandHslShift(
-                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> midHsl.hueDeg[i] * 0.45f },
-                satScale = FloatArray(SPECTRAL_BAND_COUNT) { 0.94f }
-            )).normalized12()
-
-            // De-biased split-toning residual after subtracting scene illumination cast
-            val residualA = (normDist.meanA - ANCHOR_TARGET_MEAN_A)
-            val residualB = (normDist.meanB - ANCHOR_TARGET_MEAN_B)
-
-            val created = TargetCameraDnaEntity(
-                id = newId,
-                name = customName.ifBlank { "${brandSystem.displayName} Reference DNA" },
-                brandSystem = brandSystem.name,
-                subtitle = "Scene-Normalized DNA • $added Sampel Asli",
-                description = aiResult?.opticalNotesIndonesian?.takeIf { it.isNotBlank() }
-                    ?: "Diekstrak dengan regularisasi Oklab (λ=${String.format(Locale.US, "%.2f", normDist.effectiveLambda)}) dan cross-talk 12-pita bebas bias iluminasi.",
-                oklabMeanL = normDist.meanL,
-                oklabStdL = normDist.stdL,
-                oklabMeanA = normDist.meanA,
-                oklabStdA = avgStdA.coerceIn(0.002f, 0.070f),
-                oklabMeanB = normDist.meanB,
-                oklabStdB = avgStdB.coerceIn(0.002f, 0.072f),
-                shadowToe = derivedShadowToe,
-                midtoneGamma = aiResult?.midtoneGamma ?: 0.97f,
-                highlightShoulder = derivedShoulder,
-                blackFloorLift = (debiasedP05 * 0.24f).coerceIn(0.005f, 0.030f),
-                splitShadowTintA = (residualA * 0.30f).coerceIn(-0.012f, 0.012f),
-                splitShadowTintB = (residualB * 0.30f).coerceIn(-0.014f, 0.014f),
-                splitHighlightTintA = (residualA * 0.25f).coerceIn(-0.010f, 0.012f),
-                splitHighlightTintB = (residualB * 0.40f + 0.004f).coerceIn(-0.008f, 0.020f),
-                shadowHslJson = CuratedCameraProfiles.encodeBandHsl(shdHsl),
-                midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(midHsl),
-                highlightHslJson = CuratedCameraProfiles.encodeBandHsl(hiHsl),
-                midFreqPopBoost = aiResult?.midFreqPop ?: avgPop,
-                hfEdgeSoftening = 0.70f,
-                preCurveCos4Vignette = aiResult?.lensVignette ?: 0.34f,
-                redHalationStrength = aiResult?.halation ?: 0.28f,
-                microTextureType = defaultTexture.name,
-                defaultGrain = aiResult?.grain ?: 0.34f,
-                skinProtectionDefault = 0.90f,
-                isMonochrome = avgStdA < 0.006f && avgStdB < 0.006f,
-                referenceSampleCount = added,
-                isBuiltIn = false,
-                isCustomRecipe = false,
-                aiOpticalNotes = aiResult?.opticalNotesIndonesian.orEmpty(),
-                sortOrder = 50,
-                regularizationLambda = normDist.effectiveLambda
-            )
-            dao.upsertTargetProfile(created)
-            return created
-        }
+    suspend fun resetSourceProfileToFactory(id: Long): SourceSensorDnaEntity? {
+        val existing = dao.getAllSourceProfilesOnce().firstOrNull { it.id == id } ?: return null
+        val resetEntity = resetSourceToFactoryPure(existing)
+        dao.upsertSourceProfile(resetEntity)
+        return resetEntity
     }
 
     suspend fun saveCustomUserRecipe(
@@ -642,12 +399,12 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                 if (rawId.isBlank()) continue
 
                 val factoryBuiltIn = builtInMap[rawId]
-                val incomingRefCount = o.optInt("referenceSampleCount", 1).coerceIn(1, 100_000)
+                val incomingRefCount = o.optInt("referenceSampleCount", 0).coerceIn(0, 100_000)
 
                 if (factoryBuiltIn != null) {
-                    // Protect all 15 built-in presets: ignore non-enriched overwrites completely, and if
-                    // genuinely enriched with extra reference samples, lock canonical identity & topology!
-                    if (incomingRefCount <= factoryBuiltIn.referenceSampleCount) {
+                    // Protect all 15 built-in presets: ignore untrained (0-sample) overwrites completely, and if
+                    // genuinely trained with real reference samples (> 0), lock canonical identity & topology!
+                    if (incomingRefCount <= 0) {
                         continue
                     }
                     val lockedMono = factoryBuiltIn.isMonochrome
@@ -778,68 +535,6 @@ class GColorLabRepository(private val dao: GColorLabDao) {
 
     suspend fun deleteExternalSource(id: Long) = dao.deleteExternalSourceProfile(id)
 
-    private fun updateLensOffsetsJson(
-        currentJson: String,
-        samples: List<Pair<ExifInspectionResult, ImageOpticalStats>>
-    ): String {
-        val root = try { JSONObject(currentJson) } catch (_: Exception) { JSONObject(CuratedCameraProfiles.defaultLensOffsetsJson()) }
-        samples.groupBy { it.first.subLens }.forEach { (lens, group) ->
-            val obj = root.optJSONObject(lens.name) ?: JSONObject()
-            val prevCount = obj.optInt("count", 0)
-            val addCount = group.size
-            val oldW = prevCount.coerceAtLeast(1).toFloat()
-            val newW = addCount.toFloat()
-            val wbTempMeas = (group.map { it.second.oklabMeanB }.average().toFloat() - 0.016f).coerceIn(-0.18f, 0.18f)
-            val wbTintMeas = (group.map { it.second.oklabMeanA }.average().toFloat() - 0.010f).coerceIn(-0.18f, 0.18f)
-            val prevTemp = obj.optDouble("wbTemp", 0.0).toFloat()
-            val prevTint = obj.optDouble("wbTint", 0.0).toFloat()
-            obj.put("wbTemp", ((prevTemp * oldW + wbTempMeas * newW) / (oldW + newW)).toDouble())
-            obj.put("wbTint", ((prevTint * oldW + wbTintMeas * newW) / (oldW + newW)).toDouble())
-            obj.put("chromaScale", obj.optDouble("chromaScale", 1.0))
-            obj.put("count", prevCount + addCount)
-            root.put(lens.name, obj)
-        }
-        return root.toString()
-    }
-
-    private fun updateLightingBucketsJson(
-        currentJson: String,
-        samples: List<Pair<ExifInspectionResult, ImageOpticalStats>>
-    ): String {
-        val root = try { JSONObject(currentJson) } catch (_: Exception) { JSONObject(CuratedCameraProfiles.defaultLightingBucketsJson()) }
-        samples.groupBy { it.first.detectedLighting }.forEach { (light, group) ->
-            val obj = root.optJSONObject(light.name) ?: JSONObject()
-            val prevCount = obj.optInt("count", 0)
-            val addCount = group.size
-            val oldW = prevCount.coerceAtLeast(1).toFloat()
-            val newW = addCount.toFloat()
-            val wbMeas = (group.map { it.second.oklabMeanB }.average().toFloat() - 0.016f).coerceIn(-0.20f, 0.20f)
-            val shdMeas = (group.map { it.second.oklabMeanL }.average().toFloat() - 0.49f).coerceIn(-0.20f, 0.20f)
-            val prevWb = obj.optDouble("wbAdjust", 0.0).toFloat()
-            val prevShd = obj.optDouble("shadowComp", 0.0).toFloat()
-            obj.put("wbAdjust", ((prevWb * oldW + wbMeas * newW) / (oldW + newW)).toDouble())
-            obj.put("shadowComp", ((prevShd * oldW + shdMeas * newW) / (oldW + newW)).toDouble())
-            obj.put("count", prevCount + addCount)
-            root.put(light.name, obj)
-        }
-        return root.toString()
-    }
-
-    private fun countNonZeroEntries(jsonStr: String): Int {
-        return try {
-            val root = JSONObject(jsonStr)
-            var count = 0
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                if ((root.optJSONObject(key)?.optInt("count", 0) ?: 0) > 0) count++
-            }
-            count
-        } catch (_: Exception) {
-            0
-        }
-    }
-
     private fun sanitizeLensOffsetsJson(rawJson: String): String {
         return try {
             val parsed = JSONObject(rawJson)
@@ -909,6 +604,19 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         private const val ANCHOR_TARGET_MEAN_A = 0.008f
         private const val ANCHOR_TARGET_MEAN_B = 0.016f
 
+        private data class LensEntryState(
+            val wbTemp: Float,
+            val wbTint: Float,
+            val chromaScale: Float,
+            val count: Int
+        )
+
+        private data class LightEntryState(
+            val wbAdjust: Float,
+            val shadowComp: Float,
+            val count: Int
+        )
+
         fun clampVaultFloat(raw: Double, fallback: Float, minVal: Float, maxVal: Float): Float {
             if (!raw.isFinite()) return fallback.coerceIn(minVal, maxVal)
             return raw.toFloat().coerceIn(minVal, maxVal)
@@ -953,6 +661,618 @@ class GColorLabRepository(private val dao: GColorLabDao) {
 
         fun formatCsvFloats(arr: FloatArray): String =
             arr.joinToString(",") { String.format(Locale.US, "%.4f", it) }
+
+        /**
+         * Pure Deterministic Empirical State Machine for SourceSensorDna:
+         * - prevCount == 0: 100% pure empirical calibration from real user samples (oldW = 0f, sampleCount = batchSize).
+         * - prevCount > 0: Cumulative Bayesian weighted merge (oldW = prevCount, sampleCount = prevCount + batchSize).
+         */
+        fun mergeSourceBatchPure(
+            existing: SourceSensorDnaEntity?,
+            canonicalSig: String,
+            displayLabel: String,
+            isInternalPipeline: Boolean,
+            sampleStats: List<Pair<ExifInspectionResult, ImageOpticalStats>>,
+            aiResult: DistilledSourceAiResult? = null
+        ): SourceSensorDnaEntity {
+            require(sampleStats.isNotEmpty()) { "sampleStats must not be empty" }
+
+            val addedCount = sampleStats.size
+            val prevCount = (existing?.sampleCount ?: 0).coerceAtLeast(0)
+            val isFirstRealBatch = prevCount == 0
+            val totalCount = prevCount + addedCount
+
+            val oldW = if (isFirstRealBatch) 0f else prevCount.toFloat()
+            val newW = addedCount.toFloat() * (if (aiResult != null) 1.35f else 1.0f)
+            val sumW = (oldW + newW).coerceAtLeast(1e-5f)
+
+            val avgL = sampleStats.map { it.second.oklabMeanL }.average().toFloat()
+            val avgStdL = sampleStats.map { it.second.oklabStdL }.average().toFloat()
+            val avgA = sampleStats.map { it.second.oklabMeanA }.average().toFloat()
+            val avgB = sampleStats.map { it.second.oklabMeanB }.average().toFloat()
+            val avgHf = sampleStats.map { it.second.hfSharpnessIndex }.average().toFloat()
+            val avgSmooth = sampleStats.map { it.second.shadowSmoothness }.average().toFloat()
+            val avgHalo = sampleStats.map { it.second.haloOvershootIndex }.average().toFloat()
+            val avgMicroDeficit = sampleStats.map { it.second.microVarianceDeficit }.average().toFloat()
+            val avgSkinHue = sampleStats.map { OklabAndStatsAnalyzer.resolveSkinHueCenter(it.second.skinHueDeg) }
+                .average().toFloat()
+            val avgSkinChroma = sampleStats.map { it.second.skinChroma }.average().toFloat()
+            val avgSkinDeltaL = sampleStats.map { it.second.skinBiasDeltaL }.average().toFloat()
+            val avgSkinDeltaChroma = sampleStats.map { it.second.skinBiasDeltaChroma }.average().toFloat()
+
+            val measuredWbTemp = (avgB - 0.016f).coerceIn(-0.28f, 0.28f) + (aiResult?.wbTempBiasDelta ?: 0f)
+            val measuredWbTint = (avgA - 0.010f).coerceIn(-0.25f, 0.25f) + (aiResult?.wbTintBiasDelta ?: 0f)
+            val measuredHdrShadow = ((avgL - 0.48f).coerceAtLeast(0f) * 1.2f + (0.24f - avgStdL).coerceAtLeast(0f))
+                .coerceIn(0.02f, 0.42f).let { base -> aiResult?.hdrShadowBias ?: base }
+            val measuredHdrHighlight = ((0.24f - avgStdL).coerceAtLeast(0f) * 1.3f)
+                .coerceIn(0.02f, 0.40f)
+            val measuredOversharpen = aiResult?.oversharpenSeverity ?: avgHf.coerceIn(0.08f, 0.92f)
+            val measuredPlasticity = aiResult?.denoisingSeverity ?: avgSmooth.coerceIn(0.08f, 0.90f)
+
+            val measuredHaloOvershoot = if (aiResult != null) {
+                (avgHalo * 0.60f + aiResult.haloOvershootSeverity * 0.40f).coerceIn(0.04f, 0.96f)
+            } else {
+                avgHalo.coerceIn(0.04f, 0.96f)
+            }
+            val measuredMicroDeficit = if (aiResult != null) {
+                (avgMicroDeficit * 0.65f + aiResult.microVarianceDeficit * 0.35f).coerceIn(0.04f, 0.94f)
+            } else {
+                avgMicroDeficit.coerceIn(0.04f, 0.94f)
+            }
+            val measuredSkinDeltaL = if (aiResult != null) {
+                (avgSkinDeltaL * 0.65f + aiResult.skinBiasDeltaL * 0.35f).coerceIn(-0.09f, 0.09f)
+            } else {
+                avgSkinDeltaL.coerceIn(-0.09f, 0.09f)
+            }
+            val measuredSkinDeltaChroma = if (aiResult != null) {
+                (avgSkinDeltaChroma * 0.65f + aiResult.skinBiasDeltaChroma * 0.35f).coerceIn(-0.035f, 0.035f)
+            } else {
+                avgSkinDeltaChroma.coerceIn(-0.035f, 0.035f)
+            }
+
+            val avgBandSat12 = FloatArray(SPECTRAL_BAND_COUNT) { band ->
+                val rawSat = sampleStats.map {
+                    it.second.bandSaturationMean.getOrElse(band) { 0.10f }
+                }.average().toFloat()
+                val aiScale = aiResult?.bandExcessSaturation?.getOrNull(band) ?: 1.0f
+                if (aiResult != null) {
+                    ((rawSat / 0.105f).coerceIn(0.82f, 1.36f) * 0.55f + aiScale * 0.45f).coerceIn(0.80f, 1.40f)
+                } else {
+                    (rawSat / 0.105f).coerceIn(0.80f, 1.40f)
+                }
+            }
+            val avgBandHue12 = FloatArray(SPECTRAL_BAND_COUNT) { band ->
+                val rawHue = sampleStats.map {
+                    it.second.bandHueBiasDeg.getOrElse(band) { 0f }
+                }.average().toFloat()
+                val aiHue = aiResult?.bandHueSkewDeg?.getOrNull(band) ?: 0f
+                if (aiResult != null) {
+                    (rawHue * 0.5f + aiHue * 0.5f).coerceIn(-18f, 18f)
+                } else {
+                    rawHue.coerceIn(-18f, 18f)
+                }
+            }
+
+            val prevChroma12 = if (isFirstRealBatch) FloatArray(SPECTRAL_BAND_COUNT) { 1.0f }
+            else parseSpectralCsv12(existing?.chromaBiasCsv, 1.0f)
+            val prevHue12 = if (isFirstRealBatch) FloatArray(SPECTRAL_BAND_COUNT) { 0.0f }
+            else parseSpectralCsv12(existing?.hueBiasCsv, 0.0f)
+
+            val mergedChroma12 = FloatArray(SPECTRAL_BAND_COUNT) { i ->
+                (prevChroma12[i] * oldW + avgBandSat12[i] * newW) / sumW
+            }
+            val mergedHue12 = FloatArray(SPECTRAL_BAND_COUNT) { i ->
+                (prevHue12[i] * oldW + avgBandHue12[i] * newW) / sumW
+            }
+
+            val seedLensJson = if (isFirstRealBatch) zeroUntrainedLensJson() else {
+                existing?.lensOffsetsJson ?: zeroUntrainedLensJson()
+            }
+            val seedLightJson = if (isFirstRealBatch) zeroUntrainedLightingJson() else {
+                existing?.lightingBucketsJson ?: zeroUntrainedLightingJson()
+            }
+            val lensJson = updateLensOffsetsJsonPure(seedLensJson, sampleStats)
+            val lightJson = updateLightingBucketsJsonPure(seedLightJson, sampleStats)
+
+            val coveredLenses = countNonZeroEntriesPure(lensJson)
+            val coveredLights = countNonZeroEntriesPure(lightJson)
+            val sampleProgress = min(
+                48,
+                (kotlin.math.ln(1.0 + totalCount.toDouble()) * 11.5).roundToInt() + min(16, totalCount / 3)
+            )
+            val maturity = min(
+                100,
+                20 + sampleProgress + coveredLenses * 6 + coveredLights * 4 + (if (aiResult != null) 8 else 0)
+            )
+
+            val targetSkinChromaScale = (avgSkinChroma / OklabAndStatsAnalyzer.ANCHOR_SKIN_CHROMA).coerceIn(0.80f, 1.25f)
+            val prevSkinCenter = if (isFirstRealBatch || existing == null) avgSkinHue
+            else OklabAndStatsAnalyzer.resolveSkinHueCenter(existing.skinHueCenterDeg)
+
+            val summaryText = aiResult?.summaryIndonesian?.takeIf { it.isNotBlank() }
+                ?: "Terkalibrasi empiris dari $totalCount sampel nyata ($coveredLenses sub-lensa • $coveredLights kondisi cahaya)."
+
+            if (isFirstRealBatch || existing == null) {
+                return SourceSensorDnaEntity(
+                    id = existing?.id ?: 0L,
+                    profileName = existing?.profileName ?: displayLabel,
+                    pipelineType = if (isInternalPipeline) PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
+                    else PipelineSourceType.EXTERNAL_GALLERY_APP.name,
+                    exifSignatureKey = canonicalSig,
+                    sampleCount = totalCount,
+                    maturityScore = maturity,
+                    wbTempBias = measuredWbTemp,
+                    wbTintBias = measuredWbTint,
+                    hdrShadowLiftBias = measuredHdrShadow,
+                    hdrHighlightCompBias = measuredHdrHighlight,
+                    digitalOversharpenIndex = measuredOversharpen,
+                    denoisingPlasticityIndex = measuredPlasticity,
+                    chromaBiasCsv = formatCsvFloats(mergedChroma12),
+                    hueBiasCsv = formatCsvFloats(mergedHue12),
+                    lensOffsetsJson = lensJson,
+                    lightingBucketsJson = lightJson,
+                    skinHueCenterDeg = avgSkinHue,
+                    skinChromaScale = targetSkinChromaScale,
+                    aiDistilledSummary = summaryText,
+                    isActiveDefault = existing?.isActiveDefault ?: false,
+                    updatedAt = System.currentTimeMillis(),
+                    haloOvershootIndex = measuredHaloOvershoot,
+                    microVarianceDeficit = measuredMicroDeficit,
+                    skinBiasDeltaL = measuredSkinDeltaL,
+                    skinBiasDeltaChroma = measuredSkinDeltaChroma
+                )
+            }
+
+            return existing.copy(
+                exifSignatureKey = canonicalSig,
+                sampleCount = totalCount,
+                maturityScore = maturity,
+                wbTempBias = (existing.wbTempBias * oldW + measuredWbTemp * newW) / sumW,
+                wbTintBias = (existing.wbTintBias * oldW + measuredWbTint * newW) / sumW,
+                hdrShadowLiftBias = (existing.hdrShadowLiftBias * oldW + measuredHdrShadow * newW) / sumW,
+                hdrHighlightCompBias = (existing.hdrHighlightCompBias * oldW + measuredHdrHighlight * newW) / sumW,
+                digitalOversharpenIndex = (existing.digitalOversharpenIndex * oldW + measuredOversharpen * newW) / sumW,
+                denoisingPlasticityIndex = (existing.denoisingPlasticityIndex * oldW + measuredPlasticity * newW) / sumW,
+                chromaBiasCsv = formatCsvFloats(mergedChroma12),
+                hueBiasCsv = formatCsvFloats(mergedHue12),
+                lensOffsetsJson = lensJson,
+                lightingBucketsJson = lightJson,
+                skinHueCenterDeg = (prevSkinCenter * oldW + avgSkinHue * newW) / sumW,
+                skinChromaScale = (existing.skinChromaScale * oldW + targetSkinChromaScale * newW) / sumW,
+                aiDistilledSummary = summaryText,
+                updatedAt = System.currentTimeMillis(),
+                haloOvershootIndex = (existing.haloOvershootIndex * oldW + measuredHaloOvershoot * newW) / sumW,
+                microVarianceDeficit = (existing.microVarianceDeficit * oldW + measuredMicroDeficit * newW) / sumW,
+                skinBiasDeltaL = (existing.skinBiasDeltaL * oldW + measuredSkinDeltaL * newW) / sumW,
+                skinBiasDeltaChroma = (existing.skinBiasDeltaChroma * oldW + measuredSkinDeltaChroma * newW) / sumW
+            )
+        }
+
+        /**
+         * Pure Deterministic Empirical State Machine for TargetCameraDna:
+         * - existing == null || existing.referenceSampleCount == 0: 100% pure empirical replacement from the
+         *   real photo batch (using numerical-stability regularization only) and referenceSampleCount = batchSize.
+         * - existing.referenceSampleCount > 0: Cumulative weighted average across batches.
+         */
+        fun mergeTargetBatchPure(
+            existing: TargetCameraDnaEntity?,
+            customName: String,
+            brandSystem: CameraBrandSystem,
+            statsList: List<ImageOpticalStats>,
+            aiResult: DistilledTargetAiResult? = null
+        ): TargetCameraDnaEntity {
+            require(statsList.isNotEmpty()) { "statsList must not be empty" }
+
+            val rawAvgL = statsList.map { it.oklabMeanL }.average().toFloat()
+            val rawAvgStdL = statsList.map { it.oklabStdL }.average().toFloat()
+            val rawAvgA = statsList.map { it.oklabMeanA }.average().toFloat()
+            val avgStdA = statsList.map { it.oklabStdA }.average().toFloat()
+            val rawAvgB = statsList.map { it.oklabMeanB }.average().toFloat()
+            val avgStdB = statsList.map { it.oklabStdB }.average().toFloat()
+            val avgPop = statsList.map { it.mfPopIndex }.average().toFloat().coerceIn(0.45f, 0.92f)
+            val avgP05 = statsList.map { it.quantileP05 }.average().toFloat()
+            val avgP95 = statsList.map { it.quantileP95 }.average().toFloat()
+
+            val added = statsList.size
+            // Minimal numerical-stability regularization for real empirical batches
+            val lambda = (existing?.regularizationLambda ?: 0.32f).coerceIn(0.30f, 0.45f)
+            val normDist = regularizeTargetDistribution(
+                rawMeanL = rawAvgL,
+                rawStdL = rawAvgStdL,
+                rawMeanA = rawAvgA,
+                rawMeanB = rawAvgB,
+                lambda = lambda
+            )
+
+            val exposureShift = (rawAvgL - ANCHOR_TARGET_MEAN_L).coerceIn(-0.22f, 0.22f)
+            val debiasedP05 = (avgP05 - exposureShift * 0.45f).coerceIn(0.01f, 0.25f)
+            val debiasedP95 = (avgP95 - exposureShift * 0.45f).coerceIn(0.72f, 0.99f)
+
+            val derivedShadowToe = aiResult?.shadowToe
+                ?: ((0.12f - debiasedP05).coerceAtLeast(0.04f) * 2.2f).coerceIn(0.05f, 0.42f)
+            val derivedMidtoneGamma = aiResult?.midtoneGamma
+                ?: (1.0f + (ANCHOR_TARGET_MEAN_L - normDist.meanL) * 0.35f).coerceIn(0.88f, 1.12f)
+            val derivedShoulder = aiResult?.highlightShoulder
+                ?: ((1.0f - debiasedP95) * 2.4f + 0.35f).coerceIn(0.40f, 0.82f)
+            val derivedBlackFloor = (debiasedP05 * 0.24f).coerceIn(0.005f, 0.030f)
+
+            val castMagnitude = kotlin.math.hypot(normDist.globalCastA, normDist.globalCastB)
+            val castDampening = (1f - (castMagnitude * 3.5f).coerceIn(0f, 0.45f))
+
+            val fallbackMid = BandHslShift(
+                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { idx ->
+                    val rawHue = statsList.map { it.bandHueBiasDeg.getOrElse(idx) { 0f } }.average().toFloat()
+                    (rawHue * castDampening).coerceIn(-16f, 16f)
+                },
+                satScale = FloatArray(SPECTRAL_BAND_COUNT) { idx ->
+                    val rawSat = statsList.map { it.bandSaturationMean.getOrElse(idx) { 0.10f } }.average().toFloat()
+                    val ratio = (rawSat / 0.105f).coerceIn(0.76f, 1.24f)
+                    1f + (ratio - 1f) * castDampening
+                }
+            )
+            val empiricalShd = (aiResult?.shadowHsl ?: BandHslShift(
+                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> fallbackMid.hueDeg[i] * 0.9f },
+                satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (fallbackMid.satScale[i] * 0.95f).coerceIn(0.72f, 1.24f) }
+            )).normalized12()
+            val empiricalMid = (aiResult?.midtoneHsl ?: fallbackMid).normalized12()
+            val empiricalHi = (aiResult?.highlightHsl ?: BandHslShift(
+                hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> empiricalMid.hueDeg[i] * 0.45f },
+                satScale = FloatArray(SPECTRAL_BAND_COUNT) { 0.94f }
+            )).normalized12()
+
+            val residualA = (normDist.meanA - ANCHOR_TARGET_MEAN_A)
+            val residualB = (normDist.meanB - ANCHOR_TARGET_MEAN_B)
+            val empSplitShdA = (residualA * 0.30f).coerceIn(-0.012f, 0.012f)
+            val empSplitShdB = (residualB * 0.30f).coerceIn(-0.014f, 0.014f)
+            val empSplitHiA = (residualA * 0.25f).coerceIn(-0.010f, 0.012f)
+            val empSplitHiB = (residualB * 0.40f + 0.004f).coerceIn(-0.008f, 0.020f)
+
+            if (existing != null) {
+                val prevRefCount = existing.referenceSampleCount.coerceAtLeast(0)
+                val lockedMono = existing.isMonochrome
+
+                if (prevRefCount == 0) {
+                    // STATE 0 -> STATE 1: 100% Pure Empirical Replacement of Factory/Slot Curve!
+                    return existing.copy(
+                        subtitle = if (existing.isBuiltIn) {
+                            "${existing.subtitle.substringBefore(" •")} • $added Sampel Empiris"
+                        } else {
+                            "DNA Empiris Murni • $added Sampel Asli"
+                        },
+                        oklabMeanL = normDist.meanL,
+                        oklabStdL = normDist.stdL,
+                        oklabMeanA = if (lockedMono) 0f else normDist.meanA,
+                        oklabStdA = if (lockedMono) 0f else avgStdA.coerceIn(0.002f, 0.070f),
+                        oklabMeanB = if (lockedMono) 0f else normDist.meanB,
+                        oklabStdB = if (lockedMono) 0f else avgStdB.coerceIn(0.002f, 0.072f),
+                        shadowToe = derivedShadowToe,
+                        midtoneGamma = derivedMidtoneGamma,
+                        highlightShoulder = derivedShoulder,
+                        blackFloorLift = derivedBlackFloor,
+                        splitShadowTintA = if (lockedMono) 0f else empSplitShdA,
+                        splitShadowTintB = if (lockedMono) 0f else empSplitShdB,
+                        splitHighlightTintA = if (lockedMono) 0f else empSplitHiA,
+                        splitHighlightTintB = if (lockedMono) 0f else empSplitHiB,
+                        shadowHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalShd),
+                        midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalMid),
+                        highlightHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalHi),
+                        midFreqPopBoost = aiResult?.midFreqPop ?: avgPop,
+                        preCurveCos4Vignette = aiResult?.lensVignette ?: existing.preCurveCos4Vignette,
+                        redHalationStrength = aiResult?.halation ?: existing.redHalationStrength,
+                        defaultGrain = aiResult?.grain ?: existing.defaultGrain,
+                        referenceSampleCount = added,
+                        aiOpticalNotes = aiResult?.opticalNotesIndonesian?.takeIf { it.isNotBlank() }
+                            ?: "Terkalibrasi empiris 100% murni dari $added foto referensi nyata.",
+                        updatedAt = System.currentTimeMillis(),
+                        regularizationLambda = normDist.effectiveLambda
+                    )
+                }
+
+                // STATE 1 -> STATE 2+: Cumulative Weighted Merge
+                val oldW = prevRefCount.toFloat()
+                val newW = added.toFloat()
+                val sumW = oldW + newW
+
+                val oldShd = CuratedCameraProfiles.decodeBandHsl(existing.shadowHslJson).normalized12()
+                val oldMid = CuratedCameraProfiles.decodeBandHsl(existing.midtoneHslJson).normalized12()
+                val oldHi = CuratedCameraProfiles.decodeBandHsl(existing.highlightHslJson).normalized12()
+
+                fun blendShift(a: BandHslShift, b: BandHslShift): BandHslShift = BandHslShift(
+                    hueDeg = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.hueDeg[i] * oldW + b.hueDeg[i] * newW) / sumW },
+                    satScale = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.satScale[i] * oldW + b.satScale[i] * newW) / sumW },
+                    lumOffset = FloatArray(SPECTRAL_BAND_COUNT) { i -> (a.lumOffset[i] * oldW + b.lumOffset[i] * newW) / sumW }
+                )
+
+                val totalRefs = prevRefCount + added
+                return existing.copy(
+                    subtitle = if (existing.isBuiltIn) {
+                        "${existing.subtitle.substringBefore(" •")} • $totalRefs Sampel Empiris"
+                    } else {
+                        "DNA Empiris Kumulatif • $totalRefs Sampel Asli"
+                    },
+                    oklabMeanL = (existing.oklabMeanL * oldW + normDist.meanL * newW) / sumW,
+                    oklabStdL = (existing.oklabStdL * oldW + normDist.stdL * newW) / sumW,
+                    oklabMeanA = if (lockedMono) 0f else (existing.oklabMeanA * oldW + normDist.meanA * newW) / sumW,
+                    oklabStdA = if (lockedMono) 0f else (existing.oklabStdA * oldW + avgStdA.coerceIn(0.002f, 0.070f) * newW) / sumW,
+                    oklabMeanB = if (lockedMono) 0f else (existing.oklabMeanB * oldW + normDist.meanB * newW) / sumW,
+                    oklabStdB = if (lockedMono) 0f else (existing.oklabStdB * oldW + avgStdB.coerceIn(0.002f, 0.072f) * newW) / sumW,
+                    shadowToe = (existing.shadowToe * oldW + derivedShadowToe * newW) / sumW,
+                    midtoneGamma = (existing.midtoneGamma * oldW + derivedMidtoneGamma * newW) / sumW,
+                    highlightShoulder = (existing.highlightShoulder * oldW + derivedShoulder * newW) / sumW,
+                    blackFloorLift = (existing.blackFloorLift * oldW + derivedBlackFloor * newW) / sumW,
+                    splitShadowTintA = if (lockedMono) 0f else (existing.splitShadowTintA * oldW + empSplitShdA * newW) / sumW,
+                    splitShadowTintB = if (lockedMono) 0f else (existing.splitShadowTintB * oldW + empSplitShdB * newW) / sumW,
+                    splitHighlightTintA = if (lockedMono) 0f else (existing.splitHighlightTintA * oldW + empSplitHiA * newW) / sumW,
+                    splitHighlightTintB = if (lockedMono) 0f else (existing.splitHighlightTintB * oldW + empSplitHiB * newW) / sumW,
+                    shadowHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldShd, empiricalShd)),
+                    midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldMid, empiricalMid)),
+                    highlightHslJson = CuratedCameraProfiles.encodeBandHsl(blendShift(oldHi, empiricalHi)),
+                    midFreqPopBoost = (existing.midFreqPopBoost * oldW + (aiResult?.midFreqPop ?: avgPop) * newW) / sumW,
+                    referenceSampleCount = totalRefs,
+                    aiOpticalNotes = aiResult?.opticalNotesIndonesian?.takeIf { it.isNotBlank() }
+                        ?: "Terkalibrasi kumulatif dari $totalRefs foto referensi nyata.",
+                    updatedAt = System.currentTimeMillis(),
+                    regularizationLambda = normDist.effectiveLambda
+                )
+            }
+
+            val defaultTexture = SensorTextureType.defaultForBrand(brandSystem)
+            val autoMono = avgStdA < 0.006f && avgStdB < 0.006f
+            val newId = "ref_${brandSystem.name.lowercase(Locale.US)}_${System.currentTimeMillis()}"
+
+            return TargetCameraDnaEntity(
+                id = newId,
+                name = customName.trim().ifBlank { "${brandSystem.displayName} Reference DNA" },
+                brandSystem = brandSystem.name,
+                subtitle = "DNA Empiris Murni • $added Sampel Asli",
+                description = aiResult?.opticalNotesIndonesian?.takeIf { it.isNotBlank() }
+                    ?: "Diekstrak murni dari $added foto referensi dengan regularisasi Oklab (λ=${String.format(Locale.US, "%.2f", normDist.effectiveLambda)}).",
+                oklabMeanL = normDist.meanL,
+                oklabStdL = normDist.stdL,
+                oklabMeanA = if (autoMono) 0f else normDist.meanA,
+                oklabStdA = if (autoMono) 0f else avgStdA.coerceIn(0.002f, 0.070f),
+                oklabMeanB = if (autoMono) 0f else normDist.meanB,
+                oklabStdB = if (autoMono) 0f else avgStdB.coerceIn(0.002f, 0.072f),
+                shadowToe = derivedShadowToe,
+                midtoneGamma = derivedMidtoneGamma,
+                highlightShoulder = derivedShoulder,
+                blackFloorLift = derivedBlackFloor,
+                splitShadowTintA = if (autoMono) 0f else empSplitShdA,
+                splitShadowTintB = if (autoMono) 0f else empSplitShdB,
+                splitHighlightTintA = if (autoMono) 0f else empSplitHiA,
+                splitHighlightTintB = if (autoMono) 0f else empSplitHiB,
+                shadowHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalShd),
+                midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalMid),
+                highlightHslJson = CuratedCameraProfiles.encodeBandHsl(empiricalHi),
+                midFreqPopBoost = aiResult?.midFreqPop ?: avgPop,
+                hfEdgeSoftening = 0.70f,
+                preCurveCos4Vignette = aiResult?.lensVignette ?: 0.34f,
+                redHalationStrength = aiResult?.halation ?: 0.28f,
+                microTextureType = defaultTexture.name,
+                defaultGrain = aiResult?.grain ?: 0.34f,
+                skinProtectionDefault = 0.90f,
+                isMonochrome = autoMono,
+                referenceSampleCount = added,
+                isBuiltIn = false,
+                isCustomRecipe = false,
+                aiOpticalNotes = aiResult?.opticalNotesIndonesian.orEmpty(),
+                sortOrder = 50,
+                regularizationLambda = normDist.effectiveLambda
+            )
+        }
+
+        fun createCustomTargetSlotPure(
+            name: String,
+            brandSystem: CameraBrandSystem,
+            textureType: SensorTextureType,
+            isMonochrome: Boolean,
+            explicitId: String? = null
+        ): TargetCameraDnaEntity {
+            val cleanName = name.trim().take(80).ifBlank { "${brandSystem.displayName} Custom Film" }
+            val slotId = explicitId ?: "slot_${brandSystem.name.lowercase(Locale.US)}_${System.currentTimeMillis()}"
+            val neutralShift = CuratedCameraProfiles.encodeBandHsl(BandHslShift())
+            return TargetCameraDnaEntity(
+                id = slotId,
+                name = cleanName,
+                brandSystem = brandSystem.name,
+                subtitle = "${textureType.label} • 0 Sampel (Siap Dilatih)",
+                description = "Slot kamera/film kustom bebas prior. Pilih sampel foto referensi di DNA Lab untuk mengisinya 100% secara empiris.",
+                oklabMeanL = ANCHOR_TARGET_MEAN_L,
+                oklabStdL = ANCHOR_TARGET_STD_L,
+                oklabMeanA = if (isMonochrome) 0f else ANCHOR_TARGET_MEAN_A,
+                oklabStdA = if (isMonochrome) 0f else 0.045f,
+                oklabMeanB = if (isMonochrome) 0f else ANCHOR_TARGET_MEAN_B,
+                oklabStdB = if (isMonochrome) 0f else 0.048f,
+                shadowToe = 0.14f,
+                midtoneGamma = 1.00f,
+                highlightShoulder = 0.62f,
+                blackFloorLift = 0.010f,
+                splitShadowTintA = 0f,
+                splitShadowTintB = 0f,
+                splitHighlightTintA = 0f,
+                splitHighlightTintB = 0f,
+                shadowHslJson = neutralShift,
+                midtoneHslJson = neutralShift,
+                highlightHslJson = neutralShift,
+                midFreqPopBoost = 0.68f,
+                hfEdgeSoftening = 0.68f,
+                preCurveCos4Vignette = 0.28f,
+                redHalationStrength = 0.22f,
+                microTextureType = textureType.name,
+                defaultGrain = 0.30f,
+                skinProtectionDefault = 0.90f,
+                isMonochrome = isMonochrome,
+                referenceSampleCount = 0,
+                isBuiltIn = false,
+                isCustomRecipe = false,
+                aiOpticalNotes = "Slot kosong siap dilatih murni dari sampel foto nyata.",
+                sortOrder = 48,
+                regularizationLambda = 0.32f
+            )
+        }
+
+        fun resetTargetToFactoryPure(existing: TargetCameraDnaEntity): TargetCameraDnaEntity {
+            val factory = CuratedCameraProfiles.findBuiltInTargetById(existing.id)
+            if (factory != null) {
+                return factory.copy(
+                    referenceSampleCount = 0,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+            val parsedBrand = CameraBrandSystem.fromVaultOrFallback(existing.brandSystem)
+            val parsedTexture = SensorTextureType.fromVaultOrBrandFallback(existing.microTextureType, parsedBrand)
+            return createCustomTargetSlotPure(
+                name = existing.name,
+                brandSystem = parsedBrand,
+                textureType = parsedTexture,
+                isMonochrome = existing.isMonochrome,
+                explicitId = existing.id
+            ).copy(updatedAt = System.currentTimeMillis())
+        }
+
+        fun resetSourceToFactoryPure(existing: SourceSensorDnaEntity): SourceSensorDnaEntity {
+            val isInternal = existing.pipelineType == PipelineSourceType.INTERNAL_LOCKED_CAMERA.name ||
+                existing.exifSignatureKey == CuratedCameraProfiles.INTERNAL_PIPELINE_KEY
+            return if (isInternal) {
+                CuratedCameraProfiles.createInitialInternalSourceProfile().copy(
+                    id = existing.id,
+                    profileName = existing.profileName,
+                    isActiveDefault = existing.isActiveDefault,
+                    sampleCount = 0,
+                    updatedAt = System.currentTimeMillis()
+                )
+            } else {
+                CuratedCameraProfiles.createInitialStockExternalProfile().copy(
+                    id = existing.id,
+                    profileName = existing.profileName,
+                    exifSignatureKey = existing.exifSignatureKey,
+                    isActiveDefault = existing.isActiveDefault,
+                    sampleCount = 0,
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+        }
+
+        private fun zeroUntrainedLensJson(): String =
+            SubLensCategory.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { lens ->
+                val chroma = when (lens) {
+                    SubLensCategory.ULTRA_WIDE -> 0.96f
+                    SubLensCategory.MAIN_WIDE -> 1.00f
+                    SubLensCategory.INSENSOR_CROP_2X -> 1.02f
+                    SubLensCategory.OPTICAL_TELEPHOTO -> 1.03f
+                }
+                "\"${lens.name}\":{\"wbTemp\":0.0,\"wbTint\":0.0,\"chromaScale\":$chroma,\"count\":0}"
+            }
+
+        private fun zeroUntrainedLightingJson(): String =
+            LightingBucket.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { lb ->
+                "\"${lb.name}\":{\"count\":0,\"wbAdjust\":0.0,\"shadowComp\":0.0}"
+            }
+
+        private fun parseLensStateFallback(json: String, key: String, defaultChroma: Float): LensEntryState {
+            val pattern = Regex("\"$key\"\\s*:\\s*\\{([^}]*)\\}")
+            val body = pattern.find(json)?.groupValues?.getOrNull(1) ?: return LensEntryState(0f, 0f, defaultChroma, 0)
+            fun findNum(field: String, def: Float): Float =
+                Regex("\"$field\"\\s*:\\s*([-+0-9.eE]+)").find(body)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: def
+            val count = Regex("\"count\"\\s*:\\s*(\\d+)").find(body)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            return LensEntryState(
+                wbTemp = findNum("wbTemp", 0f),
+                wbTint = findNum("wbTint", 0f),
+                chromaScale = findNum("chromaScale", defaultChroma),
+                count = count
+            )
+        }
+
+        private fun parseLightStateFallback(json: String, key: String): LightEntryState {
+            val pattern = Regex("\"$key\"\\s*:\\s*\\{([^}]*)\\}")
+            val body = pattern.find(json)?.groupValues?.getOrNull(1) ?: return LightEntryState(0f, 0f, 0)
+            fun findNum(field: String, def: Float): Float =
+                Regex("\"$field\"\\s*:\\s*([-+0-9.eE]+)").find(body)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: def
+            val count = Regex("\"count\"\\s*:\\s*(\\d+)").find(body)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            return LightEntryState(
+                wbAdjust = findNum("wbAdjust", 0f),
+                shadowComp = findNum("shadowComp", 0f),
+                count = count
+            )
+        }
+
+        private fun updateLensOffsetsJsonPure(
+            currentJson: String,
+            samples: List<Pair<ExifInspectionResult, ImageOpticalStats>>
+        ): String {
+            val byLens = samples.groupBy { it.first.subLens }
+            return SubLensCategory.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { lens ->
+                val defaultChroma = when (lens) {
+                    SubLensCategory.ULTRA_WIDE -> 0.96f
+                    SubLensCategory.MAIN_WIDE -> 1.00f
+                    SubLensCategory.INSENSOR_CROP_2X -> 1.02f
+                    SubLensCategory.OPTICAL_TELEPHOTO -> 1.03f
+                }
+                val prev = parseLensStateFallback(currentJson, lens.name, defaultChroma)
+                val group = byLens[lens]
+                val updated = if (group.isNullOrEmpty()) {
+                    prev
+                } else {
+                    val oldW = if (prev.count <= 0) 0f else prev.count.toFloat()
+                    val newW = group.size.toFloat()
+                    val sumW = oldW + newW
+                    val wbTempMeas = (group.map { it.second.oklabMeanB }.average().toFloat() - 0.016f).coerceIn(-0.18f, 0.18f)
+                    val wbTintMeas = (group.map { it.second.oklabMeanA }.average().toFloat() - 0.010f).coerceIn(-0.18f, 0.18f)
+                    LensEntryState(
+                        wbTemp = (prev.wbTemp * oldW + wbTempMeas * newW) / sumW,
+                        wbTint = (prev.wbTint * oldW + wbTintMeas * newW) / sumW,
+                        chromaScale = prev.chromaScale,
+                        count = prev.count + group.size
+                    )
+                }
+                String.format(
+                    Locale.US,
+                    "\"%s\":{\"wbTemp\":%.5f,\"wbTint\":%.5f,\"chromaScale\":%.3f,\"count\":%d}",
+                    lens.name,
+                    updated.wbTemp,
+                    updated.wbTint,
+                    updated.chromaScale,
+                    updated.count
+                )
+            }
+        }
+
+        private fun updateLightingBucketsJsonPure(
+            currentJson: String,
+            samples: List<Pair<ExifInspectionResult, ImageOpticalStats>>
+        ): String {
+            val byLight = samples.groupBy { it.first.detectedLighting }
+            return LightingBucket.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { light ->
+                val prev = parseLightStateFallback(currentJson, light.name)
+                val group = byLight[light]
+                val updated = if (group.isNullOrEmpty()) {
+                    prev
+                } else {
+                    val oldW = if (prev.count <= 0) 0f else prev.count.toFloat()
+                    val newW = group.size.toFloat()
+                    val sumW = oldW + newW
+                    val wbMeas = (group.map { it.second.oklabMeanB }.average().toFloat() - 0.016f).coerceIn(-0.20f, 0.20f)
+                    val shdMeas = (group.map { it.second.oklabMeanL }.average().toFloat() - 0.49f).coerceIn(-0.20f, 0.20f)
+                    LightEntryState(
+                        wbAdjust = (prev.wbAdjust * oldW + wbMeas * newW) / sumW,
+                        shadowComp = (prev.shadowComp * oldW + shdMeas * newW) / sumW,
+                        count = prev.count + group.size
+                    )
+                }
+                String.format(
+                    Locale.US,
+                    "\"%s\":{\"count\":%d,\"wbAdjust\":%.5f,\"shadowComp\":%.5f}",
+                    light.name,
+                    updated.count,
+                    updated.wbAdjust,
+                    updated.shadowComp
+                )
+            }
+        }
+
+        private fun countNonZeroEntriesPure(jsonStr: String): Int =
+            Regex("\"count\"\\s*:\\s*(\\d+)").findAll(jsonStr)
+                .count { (it.groupValues.getOrNull(1)?.toIntOrNull() ?: 0) > 0 }
 
         /**
          * Scene-Normalized Target Reference Regularizer:

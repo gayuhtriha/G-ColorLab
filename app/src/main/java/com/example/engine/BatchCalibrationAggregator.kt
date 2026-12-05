@@ -98,7 +98,7 @@ object BatchCalibrationAggregator {
         addedBatchCount: Int,
         hasAiDistillation: Boolean
     ): Pair<Float, Float> {
-        val oldW = if (previousSampleCount <= 0) 1.2f else previousSampleCount.toFloat()
+        val oldW = if (previousSampleCount <= 0) 0f else previousSampleCount.toFloat()
         val newW = addedBatchCount.coerceAtLeast(1).toFloat() * (if (hasAiDistillation) 1.35f else 1.0f)
         return oldW to newW
     }

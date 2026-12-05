@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +86,7 @@ import com.example.data.TargetCameraDnaEntity
 import com.example.engine.CameraLensRouter
 import com.example.engine.CapturedLensMetadata
 import com.example.engine.LensSwitchTopology
+import com.example.engine.VolumeShutterController
 import com.example.model.CameraAspectMode
 import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
@@ -631,6 +633,68 @@ fun LockedIspCameraScreen(
                     )
                 }
 
+                val triggerCaptureAction: () -> Unit = {
+                    if (!isCapturing) {
+                        val captureMeta = CapturedLensMetadata(
+                            subLensCategory = activeOption.subLensCategory,
+                            focal35mm = activeOption.focal35mm,
+                            rawFocalMm = activeOption.rawFocalMm,
+                            fNumber = activeOption.fNumber,
+                            zoomLabel = activeOption.label
+                        )
+                        val captureFacing = lensFacing
+                        imageCapture.takePicture(
+                            ContextCompat.getMainExecutor(context),
+                            object : ImageCapture.OnImageCapturedCallback() {
+                                override fun onCaptureSuccess(image: ImageProxy) {
+                                    try {
+                                        val rawBmp = image.toBitmap()
+                                        val rot = image.imageInfo.rotationDegrees
+                                        val isFront = captureFacing == CameraSelector.LENS_FACING_FRONT
+                                        val oriented = if (rot != 0 || isFront) {
+                                            val m = Matrix().apply {
+                                                if (rot != 0) postRotate(rot.toFloat())
+                                                if (isFront) postScale(-1f, 1f)
+                                            }
+                                            val transformed = Bitmap.createBitmap(
+                                                rawBmp,
+                                                0,
+                                                0,
+                                                rawBmp.width,
+                                                rawBmp.height,
+                                                m,
+                                                true
+                                            )
+                                            if (transformed !== rawBmp) rawBmp.recycle()
+                                            transformed
+                                        } else {
+                                            rawBmp
+                                        }
+                                        onPhotoCaptured(oriented, captureMeta)
+                                    } catch (e: Exception) {
+                                        Log.e("LockedIspCam", "Bitmap capture decode failed", e)
+                                    } finally {
+                                        image.close()
+                                    }
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {
+                                    Log.e("LockedIspCam", "Capture error", exception)
+                                }
+                            }
+                        )
+                    }
+                }
+                val latestShutterTrigger by rememberUpdatedState(triggerCaptureAction)
+                DisposableEffect(hasCameraPermission) {
+                    if (hasCameraPermission) {
+                        VolumeShutterController.register { latestShutterTrigger() }
+                    }
+                    onDispose {
+                        VolumeShutterController.unregister()
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .size(74.dp)
@@ -642,56 +706,7 @@ fun LockedIspCameraScreen(
                             if (isCalibrationMode) MaterialTheme.colorScheme.secondary
                             else MaterialTheme.colorScheme.primary
                         )
-                        .clickable(enabled = !isCapturing) {
-                            val captureMeta = CapturedLensMetadata(
-                                subLensCategory = activeOption.subLensCategory,
-                                focal35mm = activeOption.focal35mm,
-                                rawFocalMm = activeOption.rawFocalMm,
-                                fNumber = activeOption.fNumber,
-                                zoomLabel = activeOption.label
-                            )
-                            val captureFacing = lensFacing
-                            imageCapture.takePicture(
-                                ContextCompat.getMainExecutor(context),
-                                object : ImageCapture.OnImageCapturedCallback() {
-                                    override fun onCaptureSuccess(image: ImageProxy) {
-                                        try {
-                                            val rawBmp = image.toBitmap()
-                                            val rot = image.imageInfo.rotationDegrees
-                                            val isFront = captureFacing == CameraSelector.LENS_FACING_FRONT
-                                            val oriented = if (rot != 0 || isFront) {
-                                                val m = Matrix().apply {
-                                                    if (rot != 0) postRotate(rot.toFloat())
-                                                    if (isFront) postScale(-1f, 1f)
-                                                }
-                                                val transformed = Bitmap.createBitmap(
-                                                    rawBmp,
-                                                    0,
-                                                    0,
-                                                    rawBmp.width,
-                                                    rawBmp.height,
-                                                    m,
-                                                    true
-                                                )
-                                                if (transformed !== rawBmp) rawBmp.recycle()
-                                                transformed
-                                            } else {
-                                                rawBmp
-                                            }
-                                            onPhotoCaptured(oriented, captureMeta)
-                                        } catch (e: Exception) {
-                                            Log.e("LockedIspCam", "Bitmap capture decode failed", e)
-                                        } finally {
-                                            image.close()
-                                        }
-                                    }
-
-                                    override fun onError(exception: ImageCaptureException) {
-                                        Log.e("LockedIspCam", "Capture error", exception)
-                                    }
-                                }
-                            )
-                        }
+                        .clickable(enabled = !isCapturing) { triggerCaptureAction() }
                         .testTag("camera_shutter_button"),
                     contentAlignment = Alignment.Center
                 ) {

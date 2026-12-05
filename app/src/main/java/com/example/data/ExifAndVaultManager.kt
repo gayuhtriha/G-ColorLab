@@ -448,12 +448,9 @@ object ExifAndVaultManager {
         }
         root.put("sources", srcArr)
 
-        val builtInFactoryRefCounts = CuratedCameraProfiles.builtInTargetProfiles()
-            .associate { it.id to it.referenceSampleCount }
         val tgtArr = JSONArray()
         targets.filter { t ->
-            val factoryCount = builtInFactoryRefCounts[t.id]
-            !t.isBuiltIn || t.isCustomRecipe || (factoryCount != null && t.referenceSampleCount > factoryCount)
+            !t.isBuiltIn || t.isCustomRecipe || t.referenceSampleCount > 0
         }.forEach { t ->
             tgtArr.put(
                 JSONObject().apply {

@@ -25,10 +25,12 @@ import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
 import com.example.engine.BatchCalibrationAggregator
 import com.example.engine.CapturedLensMetadata
+import com.example.engine.CubeLutExporter
 import com.example.engine.DeviceCapabilities
 import com.example.engine.DeviceCapabilityResolver
 import com.example.engine.IndexedSampleTelemetry
 import com.example.engine.OklabAndStatsAnalyzer
+import com.example.engine.PanoramaCarouselExporter
 import com.example.engine.SixStageOpticalEngine
 import com.example.model.CameraAspectMode
 import com.example.model.CameraBrandSystem
@@ -36,6 +38,7 @@ import com.example.model.EditSliders
 import com.example.model.ExifInspectionResult
 import com.example.model.ImageOpticalStats
 import com.example.model.LightingBucket
+import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
 import com.google.firebase.ai.type.QuotaExceededException
 import kotlinx.coroutines.CancellationException
@@ -1357,13 +1360,240 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun showExternalShareRejectedWarning() {
+        _currentTab.value = AppTab.DARKROOM_EDITOR
+        _editorState.update {
+            it.copy(
+                statusBanner = "Kiriman ditolak: hanya URI gambar eksternal berskema content:// yang diizinkan."
+            )
+        }
+    }
+
+    fun exportCubeLutToUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val state = _editorState.value
+        val src = sourceProfiles.value.firstOrNull { it.id == _selectedSourceId.value }
+            ?: CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
+            ?: CuratedCameraProfiles.builtInTargetProfiles().first()
+
+        viewModelScope.launch {
+            _editorState.update { it.copy(isExportingMaster = true) }
+            try {
+                withContext(Dispatchers.IO) {
+                    val out = ctx.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Tidak dapat membuka berkas tujuan .cube.")
+                    out.use { stream ->
+                        CubeLutExporter.writeCubeLutToStream(
+                            outputStream = stream,
+                            sourceDna = src,
+                            targetDna = tgt,
+                            sliders = state.sliders,
+                            exifInfo = state.exifInfo,
+                            personalTaste = personalTaste.value,
+                            gridSize = CubeLutExporter.DEFAULT_LUT_GRID_SIZE
+                        )
+                    }
+                }
+                _editorState.update {
+                    it.copy(
+                        isExportingMaster = false,
+                        statusBanner = "3D LUT 33×33×33 (.cube • 35.937 titik RGB) untuk '${tgt.name}' berhasil disimpan!"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "3D LUT .cube export failed", e)
+                _editorState.update {
+                    it.copy(
+                        isExportingMaster = false,
+                        statusBanner = "Gagal mengekspor 3D LUT (.cube): ${e.localizedMessage}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportPanoramaCarouselToGallery() {
+        val ctx = getApplication<Application>()
+        val state = _editorState.value
+        val src = sourceProfiles.value.firstOrNull { it.id == _selectedSourceId.value }
+            ?: CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
+            ?: CuratedCameraProfiles.builtInTargetProfiles().first()
+
+        viewModelScope.launch {
+            _editorState.update { it.copy(isExportingMaster = true) }
+            try {
+                val caps = withContext(Dispatchers.Default) { resolveCapabilitiesSync() }
+                val maxExportEdge = caps.computeTier.maxExportEdgePx
+
+                val savedUris = withContext(Dispatchers.IO) {
+                    val fullResInput = state.sourceUri?.let {
+                        ExifAndVaultManager.loadOrientedBitmap(
+                            context = ctx,
+                            uri = it,
+                            maxDimension = maxExportEdge,
+                            preferWideGamutP3 = caps.supportsWideColorGamutP3
+                        )
+                    } ?: state.originalPreviewBitmap ?: return@withContext emptyList()
+
+                    val inputAspect = fullResInput.width.toFloat() / fullResInput.height.toFloat().coerceAtLeast(1f)
+                    val panoAspectCrop = if (inputAspect < 1.65f) CameraAspectMode.XPAN_65_24 else null
+
+                    var gradedPano: Bitmap? = null
+                    try {
+                        gradedPano = withContext(Dispatchers.Default) {
+                            SixStageOpticalEngine.processBitmap(
+                                input = fullResInput,
+                                sourceDna = src,
+                                targetDna = tgt,
+                                sliders = state.sliders,
+                                exifInfo = state.exifInfo,
+                                personalTaste = personalTaste.value,
+                                aspectCrop = panoAspectCrop,
+                                includeExhibitionFrame = false,
+                                capabilities = caps
+                            )
+                        }
+                    } finally {
+                        if (fullResInput !== state.originalPreviewBitmap && !fullResInput.isRecycled) {
+                            fullResInput.recycle()
+                        }
+                    }
+
+                    val panoBmp = gradedPano ?: return@withContext emptyList()
+                    try {
+                        val uris = PanoramaCarouselExporter.exportCarouselToGallery(
+                            context = ctx,
+                            gradedPanorama = panoBmp,
+                            targetProfileName = tgt.name,
+                            exifInfo = state.exifInfo,
+                            preferWideGamutP3 = caps.supportsWideColorGamutP3
+                        )
+                        uris.firstOrNull()?.let { firstUri ->
+                            repository.recordUserTasteAndHistory(
+                                outputUri = firstUri.toString(),
+                                sourceProfile = src,
+                                targetProfile = tgt,
+                                exifInfo = state.exifInfo,
+                                sliders = state.sliders
+                            )
+                        }
+                        uris
+                    } finally {
+                        if (panoBmp !== state.renderedPreviewBitmap && !panoBmp.isRecycled) {
+                            panoBmp.recycle()
+                        }
+                    }
+                }
+
+                _editorState.update {
+                    it.copy(
+                        isExportingMaster = false,
+                        statusBanner = if (savedUris.size >= 3) {
+                            "Carousel Panorama XPan (${savedUris.size - 1} slide 4:5 mulus + 1 bingkai penuh Obsidian Matte) tersimpan di Galeri!"
+                        } else {
+                            "Gagal mengekspor Carousel Panorama ke Galeri."
+                        }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Panorama carousel export failed", e)
+                _editorState.update {
+                    it.copy(
+                        isExportingMaster = false,
+                        statusBanner = "Ekspor Carousel Panorama gagal: ${e.localizedMessage}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun createCustomTargetProfileSlot(
+        name: String,
+        brand: CameraBrandSystem,
+        texture: SensorTextureType,
+        isMonochrome: Boolean,
+        onCreated: ((TargetCameraDnaEntity) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val slot = withContext(Dispatchers.IO) {
+                repository.createEmptyCustomTargetSlot(
+                    name = name,
+                    brandSystem = brand,
+                    textureType = texture,
+                    isMonochrome = isMonochrome
+                )
+            }
+            selectTargetProfile(slot)
+            _calibrationState.value = CalibrationUiState.Success(
+                message = "Profil baru '${slot.name}' dibuat (0 sampel). Pilih foto referensi untuk melatih 100% empiris!"
+            )
+            onCreated?.invoke(slot)
+        }
+    }
+
     fun deleteCustomTarget(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.deleteCustomTarget(id)
             if (_selectedTargetId.value == id) {
-                _selectedTargetId.value = "leica_m11_classic"
+                val fallback = database.dao().getAllTargetProfilesOnce().firstOrNull()
+                _selectedTargetId.value = fallback?.id ?: "leica_m11_classic"
                 schedulePreviewRender(immediate = true)
             }
+            _calibrationState.value = CalibrationUiState.Success(
+                message = "Profil kamera/resep kustom berhasil dihapus."
+            )
+        }
+    }
+
+    fun deleteExternalSourceProfile(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteExternalSource(id)
+            val remaining = database.dao().getAllSourceProfilesOnce()
+            if (_selectedSourceId.value == id) {
+                val nextActive = remaining.firstOrNull { it.isActiveDefault } ?: remaining.firstOrNull()
+                if (nextActive != null) {
+                    _selectedSourceId.value = nextActive.id
+                    repository.setActiveSource(nextActive.id)
+                }
+                schedulePreviewRender(immediate = true)
+            }
+            _calibrationState.value = CalibrationUiState.Success(
+                message = "Profil kamera eksternal berhasil dihapus."
+            )
+        }
+    }
+
+    fun resetTargetProfileToFactory(id: String) {
+        viewModelScope.launch {
+            val reset = withContext(Dispatchers.IO) {
+                repository.resetTargetProfileToFactory(id)
+            } ?: return@launch
+            if (_selectedTargetId.value == id) {
+                selectTargetProfile(reset)
+            } else {
+                schedulePreviewRender(immediate = true)
+            }
+            _calibrationState.value = CalibrationUiState.Success(
+                message = "Profil '${reset.name}' dikembalikan ke kalibrasi pabrik (0 sampel empiris)."
+            )
+        }
+    }
+
+    fun resetSourceProfileToFactory(id: Long) {
+        viewModelScope.launch {
+            val reset = withContext(Dispatchers.IO) {
+                repository.resetSourceProfileToFactory(id)
+            } ?: return@launch
+            schedulePreviewRender(immediate = true)
+            _calibrationState.value = CalibrationUiState.Success(
+                message = "Profil '${reset.profileName}' direset ke kalibrasi awal (0 sampel empiris)."
+            )
         }
     }
 

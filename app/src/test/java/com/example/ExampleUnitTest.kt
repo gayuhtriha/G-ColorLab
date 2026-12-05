@@ -9,15 +9,19 @@ import com.example.engine.BatchCalibrationAggregator
 import com.example.engine.CameraLensRouter
 import com.example.engine.CameraSensorProbe
 import com.example.engine.ComputeTier
+import com.example.engine.CubeLutExporter
 import com.example.engine.DeviceCapabilityResolver
 import com.example.engine.IndexedSampleTelemetry
 import com.example.engine.LensSwitchTopology
 import com.example.engine.MediaPickerLimitHelper
 import com.example.engine.OklabAndStatsAnalyzer
+import com.example.engine.PanoramaCarouselExporter
+import com.example.engine.ShareIntentValidator
 import com.example.engine.SixStageOpticalEngine
 import com.example.engine.UltraHdrGainmapHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
+import com.example.model.ExifInspectionResult
 import com.example.model.ImageOpticalStats
 import com.example.model.LightingBucket
 import com.example.model.SPECTRAL_BAND_COUNT
@@ -25,6 +29,7 @@ import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
 import com.google.firebase.ai.type.ThinkingLevel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -840,5 +845,309 @@ class ExampleUnitTest {
         assertEquals(ThinkingLevel.LOW, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-4-hydrogen"))
         assertEquals(ThinkingLevel.MINIMAL, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-3.5-flash-lite"))
         assertEquals(ThinkingLevel.LOW, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-5-pro"))
+    }
+
+    @Test
+    fun `empirical state machine transitions from zero factory prior to pure batch 1 then cumulative batch 2 and resets`() {
+        // 1. All 15 built-in presets and initial source profiles start at 0 real user samples
+        val builtIns = CuratedCameraProfiles.builtInTargetProfiles()
+        assertTrue("All 15 factory presets must start at referenceSampleCount=0", builtIns.all { it.referenceSampleCount == 0 })
+        val initialSrc = CuratedCameraProfiles.createInitialInternalSourceProfile()
+        assertEquals(0, initialSrc.sampleCount)
+
+        val (oldWZero, _) = BatchCalibrationAggregator.computeCumulativeBlendWeights(
+            previousSampleCount = 0,
+            addedBatchCount = 5,
+            hasAiDistillation = false
+        )
+        assertEquals(0f, oldWZero, 1e-5f)
+
+        // 2. SourceSensorDna: 0 samples -> Batch 1 (100% pure empirical) -> Batch 2 (cumulative) -> Reset (0 samples)
+        val dummyExif = ExifInspectionResult(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "G-ColorLab Locked-ISP",
+            exifSignatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
+            displaySourceLabel = "Kamera Internal G-ColorLab",
+            focalLength35mm = 26,
+            subLens = SubLensCategory.MAIN_WIDE,
+            fNumber = 1.59f,
+            iso = 100,
+            shutterSpeed = "1/250s",
+            detectedLighting = LightingBucket.DAYLIGHT,
+            isInternalLockedPipeline = true
+        )
+        fun makeStats(meanB: Float, hfSharp: Float, meanL: Float = 0.52f, stdL: Float = 0.22f): ImageOpticalStats {
+            return ImageOpticalStats(
+                oklabMeanL = meanL,
+                oklabStdL = stdL,
+                oklabMeanA = 0.010f,
+                oklabStdA = 0.030f,
+                oklabMeanB = meanB,
+                oklabStdB = 0.035f,
+                quantileP05 = 0.06f,
+                quantileP25 = 0.28f,
+                quantileP50 = meanL,
+                quantileP75 = 0.74f,
+                quantileP95 = 0.92f,
+                hfSharpnessIndex = hfSharp,
+                mfPopIndex = 0.50f,
+                shadowSmoothness = 0.36f,
+                haloOvershootIndex = 0.44f,
+                microVarianceDeficit = 0.30f
+            )
+        }
+
+        // Batch 1 (4 photos): meanB=0.116 -> measuredWbTemp = +0.10f, hfSharp = 0.74f
+        val srcBatch1 = GColorLabRepository.mergeSourceBatchPure(
+            existing = initialSrc,
+            canonicalSig = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
+            displayLabel = initialSrc.profileName,
+            isInternalPipeline = true,
+            sampleStats = List(4) { dummyExif to makeStats(meanB = 0.116f, hfSharp = 0.74f) },
+            aiResult = null
+        )
+        assertEquals(4, srcBatch1.sampleCount)
+        assertEquals("First batch must be 100% pure empirical without 0.01f factory prior dilution", 0.10f, srcBatch1.wbTempBias, 1e-4f)
+        assertEquals(0.74f, srcBatch1.digitalOversharpenIndex, 1e-4f)
+
+        // Batch 2 (4 photos): meanB=0.016 -> measuredWbTemp = 0.00f, hfSharp = 0.34f -> cumulative 50/50 blend!
+        val srcBatch2 = GColorLabRepository.mergeSourceBatchPure(
+            existing = srcBatch1,
+            canonicalSig = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
+            displayLabel = initialSrc.profileName,
+            isInternalPipeline = true,
+            sampleStats = List(4) { dummyExif to makeStats(meanB = 0.016f, hfSharp = 0.34f) },
+            aiResult = null
+        )
+        assertEquals(8, srcBatch2.sampleCount)
+        assertEquals(0.05f, srcBatch2.wbTempBias, 1e-4f)
+        assertEquals(0.54f, srcBatch2.digitalOversharpenIndex, 1e-4f)
+
+        // Reset Source to Factory Calibration -> restores sampleCount=0 and factory wbTempBias=0.01f
+        val srcReset = GColorLabRepository.resetSourceToFactoryPure(srcBatch2)
+        assertEquals(0, srcReset.sampleCount)
+        assertEquals(initialSrc.wbTempBias, srcReset.wbTempBias, 1e-4f)
+        assertEquals(initialSrc.digitalOversharpenIndex, srcReset.digitalOversharpenIndex, 1e-4f)
+
+        // 3. TargetCameraDna: Custom Slot Creation + Built-in Preset 0 -> Pure Batch 1 -> Cumulative Batch 2 -> Factory Reset
+        val newSlot = GColorLabRepository.createCustomTargetSlotPure(
+            name = "Nikon FM2 Portra",
+            brandSystem = CameraBrandSystem.KODAK,
+            textureType = SensorTextureType.KODAK_PORTRA_TGRAIN,
+            isMonochrome = false,
+            explicitId = "custom_slot_fm2"
+        )
+        assertFalse(newSlot.isBuiltIn)
+        assertFalse(newSlot.isCustomRecipe)
+        assertEquals(0, newSlot.referenceSampleCount)
+
+        val portraFactory = CuratedCameraProfiles.findBuiltInTargetById("kodak_portra_400")!!
+        assertEquals(0, portraFactory.referenceSampleCount)
+
+        val tgtBatch1 = GColorLabRepository.mergeTargetBatchPure(
+            existing = portraFactory,
+            customName = "",
+            brandSystem = CameraBrandSystem.KODAK,
+            statsList = List(3) { makeStats(meanB = 0.032f, hfSharp = 0.40f, meanL = 0.62f, stdL = 0.18f) },
+            aiResult = null
+        )
+        assertEquals(3, tgtBatch1.referenceSampleCount)
+        assertTrue("Built-in flag must stay protected", tgtBatch1.isBuiltIn)
+        assertTrue("Batch 1 must replace factory gamma empirically", abs(tgtBatch1.midtoneGamma - portraFactory.midtoneGamma) > 0.01f)
+
+        val tgtBatch2 = GColorLabRepository.mergeTargetBatchPure(
+            existing = tgtBatch1,
+            customName = "",
+            brandSystem = CameraBrandSystem.KODAK,
+            statsList = List(3) { makeStats(meanB = 0.012f, hfSharp = 0.40f, meanL = 0.38f, stdL = 0.28f) },
+            aiResult = null
+        )
+        assertEquals(6, tgtBatch2.referenceSampleCount)
+        assertTrue(
+            "Batch 2 meanL must sit cumulatively between Batch 1 and Batch 2",
+            tgtBatch2.oklabMeanL < tgtBatch1.oklabMeanL - 0.01f
+        )
+
+        val tgtReset = GColorLabRepository.resetTargetToFactoryPure(tgtBatch2)
+        assertEquals(0, tgtReset.referenceSampleCount)
+        assertEquals(portraFactory.midtoneGamma, tgtReset.midtoneGamma, 1e-5f)
+        assertEquals(portraFactory.shadowHslJson, tgtReset.shadowHslJson)
+    }
+
+    @Test
+    fun `cube lut exporter generates 35937 valid 33x33x33 rgb entries in blue outer green middle red inner order`() {
+        val srcDna = CuratedCameraProfiles.createInitialInternalSourceProfile()
+        val leicaM11 = CuratedCameraProfiles.findBuiltInTargetById("leica_m11_classic")!!
+
+        // 1. Identity LUT check (intensity = 0f) proves exact Blue-outer -> Green-middle -> Red-inner lattice order
+        val identityLut = CubeLutExporter.generateCubeLutContent(
+            sourceDna = srcDna,
+            targetDna = leicaM11,
+            sliders = EditSliders(intensity = 0f),
+            gridSize = 33
+        )
+        val idLines = identityLut.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        assertTrue(idLines.any { it == "LUT_3D_SIZE 33" })
+        assertTrue(idLines.any { it == "DOMAIN_MIN 0.0 0.0 0.0" })
+        assertTrue(idLines.any { it == "DOMAIN_MAX 1.0 1.0 1.0" })
+
+        val idDataLines = idLines.filter { it[0].isDigit() }
+        assertEquals("33^3 must equal 35,937 RGB lines", 35_937, idDataLines.size)
+
+        // Index [32] => (r=32, g=0, b=0) -> Pure Red = 1 0 0 (Red inner loop varies fastest!)
+        assertEquals("1.000000 0.000000 0.000000", idDataLines[32])
+        // Index [32 * 33 = 1056] => (r=0, g=32, b=0) -> Pure Green = 0 1 0 (Green middle loop!)
+        assertEquals("0.000000 1.000000 0.000000", idDataLines[32 * 33])
+        // Index [32 * 33 * 33 = 34848] => (r=0, g=0, b=32) -> Pure Blue = 0 0 1 (Blue outer loop!)
+        assertEquals("0.000000 0.000000 1.000000", idDataLines[32 * 33 * 33])
+
+        // 2. Full-strength optical grading LUT check: all 35,937 RGB triplets finite and within [0.0..1.0]
+        val gradedLut = CubeLutExporter.generateCubeLutContent(
+            sourceDna = srcDna,
+            targetDna = leicaM11,
+            sliders = EditSliders(intensity = 1.0f, skinToneLock = 0.85f),
+            gridSize = 33
+        )
+        val gradedData = gradedLut.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it[0].isDigit() }
+            .toList()
+        assertEquals(35_937, gradedData.size)
+        for (row in gradedData) {
+            val parts = row.split(' ')
+            assertEquals(3, parts.size)
+            for (token in parts) {
+                val v = token.toFloat()
+                assertTrue("Expected LUT value in [0..1], got $v", v.isFinite() && v in 0.0f..1.0f)
+            }
+        }
+    }
+
+    @Test
+    fun `panorama carousel exporter slices 65_24 into 2 to 4 seamless 4_5 frames plus obsidian matte summary slide`() {
+        // 1. Native 65:24 XPan panorama (6500x2400) -> 3 seamless 4:5 slides + 1 Obsidian Matte summary slide
+        val xpanGeom = PanoramaCarouselExporter.computeCarouselGeometry(6500, 2400)
+        assertTrue(xpanGeom.slideCount in 2..4)
+        assertEquals(3, xpanGeom.slideCount)
+        assertEquals(4, xpanGeom.totalOutputSlideCount)
+        assertEquals("Slide aspect must be exact 4:5", xpanGeom.slideWidth * 5, xpanGeom.slideHeight * 4)
+
+        for (i in 0 until xpanGeom.slideRectsInSource.size - 1) {
+            val cur = xpanGeom.slideRectsInSource[i]
+            val next = xpanGeom.slideRectsInSource[i + 1]
+            assertEquals("Zero-pixel horizontal seam required between slide $i and ${i + 1}", cur.right, next.left)
+            assertEquals(cur.top, next.top)
+            assertEquals(cur.height, next.height)
+        }
+
+        // Summary slide must be exact 4:5 on Obsidian Matte (#0B0C0E)
+        assertEquals(0xFF0B0C0E.toInt(), xpanGeom.summaryBackgroundArgb)
+        assertEquals(xpanGeom.summaryWidth * 5, xpanGeom.summaryHeight * 4)
+        assertTrue(xpanGeom.summaryPanoDestRect.left > 0)
+        assertTrue(xpanGeom.summaryPanoDestRect.right < xpanGeom.summaryWidth)
+
+        // 2. Standard 4:3 sensor frame (4000x3000) automatically center-crops to 65:24 and slices cleanly
+        val croppedGeom = PanoramaCarouselExporter.computeCarouselGeometry(4000, 3000)
+        assertTrue(croppedGeom.slideCount in 2..4)
+        assertEquals(croppedGeom.slideWidth * 5, croppedGeom.slideHeight * 4)
+        val croppedAspect = croppedGeom.panoCropRect.width.toFloat() / croppedGeom.panoCropRect.height.toFloat()
+        assertEquals(65f / 24f, croppedAspect, 0.01f)
+
+        // 3. Ultra-wide 32:9 panorama (7680x2160) caps cleanly at 4 seamless 4:5 slides
+        val ultraPanoGeom = PanoramaCarouselExporter.computeCarouselGeometry(7680, 2160)
+        assertEquals(4, ultraPanoGeom.slideCount)
+        assertEquals(ultraPanoGeom.slideWidth * 5, ultraPanoGeom.slideHeight * 4)
+    }
+
+    @Test
+    fun `share intent validator enforces image content scheme and blocks file traversal and own package paths`() {
+        val pkg = "com.aistudio.gcolorlab.rxmvtq"
+        val privDirs = listOf(
+            "/data/user/0/$pkg/cache",
+            "/data/user/0/$pkg/files",
+            "/storage/emulated/0/Android/data/$pkg/cache"
+        )
+
+        // Valid external MediaStore & Google Photos content:// image URIs must be accepted
+        assertTrue(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/jpeg",
+                scheme = "content",
+                authority = "media",
+                rawPath = "/external/images/media/10492",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+        assertTrue(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/*",
+                scheme = "content",
+                authority = "com.google.android.apps.photos.contentprovider",
+                rawPath = "/0/1/content%3A%2F%2Fmedia%2Fexternal%2Fimages%2Fmedia%2F88/ORIGINAL/NONE/123",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+
+        // Reject file:// scheme, http:// scheme, and non-image MIME types
+        assertFalse(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/jpeg",
+                scheme = "file",
+                authority = "",
+                rawPath = "/sdcard/DCIM/Camera/IMG_001.jpg",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+        assertFalse(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "text/plain",
+                scheme = "content",
+                authority = "media",
+                rawPath = "/external/images/media/10492",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+
+        // Reject Confused-Deputy URIs pointing to own package authority, internal dirs, or .. traversal
+        assertFalse(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/jpeg",
+                scheme = "content",
+                authority = "$pkg.fileprovider",
+                rawPath = "/cache/temp_master.jpg",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+        assertFalse(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/jpeg",
+                scheme = "content",
+                authority = "evil.external.provider",
+                rawPath = "/images/%2e%2e/%2e%2e/data/data/$pkg/shared_prefs/gcolorlab_ai_endpoints.xml",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+        assertFalse(
+            ShareIntentValidator.isSafeExternalImageUriStrings(
+                intentMimeType = "image/png",
+                scheme = "content",
+                authority = "evil.external.provider",
+                rawPath = "/data/user/0/$pkg/files/vault.json",
+                appPackageName = pkg,
+                privateDirPaths = privDirs
+            )
+        )
+
+        // Cap batch strictly at 50 URIs
+        val eightyItems = (1..80).map { "content://media/external/images/media/$it" }
+        val capped = ShareIntentValidator.capSafeBatch(eightyItems)
+        assertEquals(50, capped.size)
     }
 }

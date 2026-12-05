@@ -10,7 +10,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,7 +42,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,13 +66,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -74,7 +83,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -86,11 +97,14 @@ import coil.request.ImageRequest
 import com.example.data.PersonalTasteEntity
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
+import com.example.engine.CubeLutExporter
 import com.example.engine.MediaPickerLimitHelper
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
 import com.example.viewmodel.EditorState
 import com.example.viewmodel.GenerativeFilmUiState
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -118,6 +132,8 @@ fun DarkroomEditorScreen(
     onToggleGenerativeOutput: (Boolean) -> Unit,
     onSaveCustomRecipe: (String) -> Unit,
     onExportMasterJpeg: () -> Unit,
+    onExportCubeLut: (Uri) -> Unit = {},
+    onExportPanoramaCarousel: () -> Unit = {},
     onDismissBanner: () -> Unit
 ) {
     val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
@@ -127,12 +143,19 @@ fun DarkroomEditorScreen(
         if (uris.isNotEmpty()) onImportPhotos(uris)
     }
 
+    val cubeLutSaver = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) onExportCubeLut(uri)
+    }
+
     var showSaveRecipeDialog by rememberSaveable { mutableStateOf(false) }
     var customRecipeName by rememberSaveable { mutableStateOf("") }
     var showSourceSelectorSheet by rememberSaveable { mutableStateOf(false) }
     var generativeHint by rememberSaveable { mutableStateOf("") }
 
     val activeSource = sourceProfiles.firstOrNull { it.id == selectedSourceId } ?: sourceProfiles.firstOrNull()
+    val activeTarget = targetProfiles.firstOrNull { it.id == selectedTargetId } ?: targetProfiles.firstOrNull()
     val filteredTargets = remember(targetProfiles, selectedBrand) {
         val list = targetProfiles.filter { it.brandSystem == selectedBrand.name }
         list.ifEmpty { targetProfiles }
@@ -255,7 +278,13 @@ fun DarkroomEditorScreen(
                         onRunSceneAiMatch = onRunSceneAiMatch,
                         onRunGenerativeFilm = { onRunGenerativeFilm(generativeHint) },
                         onToggleGenerativeOutput = onToggleGenerativeOutput,
-                        onOpenSaveRecipeDialog = { showSaveRecipeDialog = true }
+                        onOpenSaveRecipeDialog = { showSaveRecipeDialog = true },
+                        onRequestExportCubeLut = {
+                            cubeLutSaver.launch(
+                                CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab")
+                            )
+                        },
+                        onExportPanoramaCarousel = onExportPanoramaCarousel
                     )
                 }
             }
@@ -299,7 +328,13 @@ fun DarkroomEditorScreen(
                     onRunSceneAiMatch = onRunSceneAiMatch,
                     onRunGenerativeFilm = { onRunGenerativeFilm(generativeHint) },
                     onToggleGenerativeOutput = onToggleGenerativeOutput,
-                    onOpenSaveRecipeDialog = { showSaveRecipeDialog = true }
+                    onOpenSaveRecipeDialog = { showSaveRecipeDialog = true },
+                    onRequestExportCubeLut = {
+                        cubeLutSaver.launch(
+                            CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab")
+                        )
+                    },
+                    onExportPanoramaCarousel = onExportPanoramaCarousel
                 )
             }
         }
@@ -405,7 +440,13 @@ private fun DarkroomCanvasSection(
             }
         }
 
-        // Main Interactive Optical Canvas (Before/After Split + Live RGB Histogram)
+        // Main Interactive Optical Canvas (1x-4x Pinch-to-Zoom + Pan + Double-Tap Reset + Before/After Split)
+        var zoomScale by remember(editorState.sourceUri) { mutableFloatStateOf(1f) }
+        var panOffset by remember(editorState.sourceUri) { mutableStateOf(Offset.Zero) }
+        val latestSplitEnabled by rememberUpdatedState(editorState.showBeforeAfterSplit)
+        val latestSplitFraction by rememberUpdatedState(editorState.splitFraction)
+        val latestUpdateSplit by rememberUpdatedState(onUpdateSplitFraction)
+
         val canvasHeightMod = if (fillHeight) Modifier.weight(1f) else Modifier.height(320.dp)
         Card(
             modifier = Modifier
@@ -418,11 +459,73 @@ private fun DarkroomCanvasSection(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(editorState.showBeforeAfterSplit) {
-                        if (editorState.showBeforeAfterSplit) {
-                            detectHorizontalDragGestures { change, _ ->
-                                val frac = (change.position.x / size.width.toFloat()).coerceIn(0.05f, 0.95f)
-                                onUpdateSplitFraction(frac)
+                    .clipToBounds()
+                    .testTag("darkroom_preview_canvas")
+                    .pointerInput(editorState.sourceUri) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            }
+                        )
+                    }
+                    .pointerInput(editorState.sourceUri) {
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            val splitLineX = w * latestSplitFraction
+                            val touchNearSplitLine = latestSplitEnabled &&
+                                abs(firstDown.position.x - splitLineX) <= 32.dp.toPx()
+
+                            var draggingSplitHandle = latestSplitEnabled &&
+                                (zoomScale <= 1.02f || touchNearSplitLine)
+
+                            do {
+                                val event = awaitPointerEvent()
+                                val activePointers = event.changes.filter { it.pressed }
+                                if (activePointers.size >= 2) {
+                                    // Multi-touch always activates smooth 1x-4x Pinch-to-Zoom + Pan without moving split line
+                                    draggingSplitHandle = false
+                                    val zoomDelta = event.calculateZoom()
+                                    val panDelta = event.calculatePan()
+                                    val newScale = (zoomScale * zoomDelta).coerceIn(1f, 4f)
+                                    val maxX = (w * (newScale - 1f)) * 0.5f
+                                    val maxY = (h * (newScale - 1f)) * 0.5f
+                                    zoomScale = newScale
+                                    panOffset = if (newScale <= 1.01f) {
+                                        Offset.Zero
+                                    } else {
+                                        Offset(
+                                            x = (panOffset.x + panDelta.x).coerceIn(-maxX, maxX),
+                                            y = (panOffset.y + panDelta.y).coerceIn(-maxY, maxY)
+                                        )
+                                    }
+                                    event.changes.forEach { ch ->
+                                        if (ch.positionChanged()) ch.consume()
+                                    }
+                                } else if (activePointers.size == 1) {
+                                    val ch = activePointers[0]
+                                    val panDelta = event.calculatePan()
+                                    if (draggingSplitHandle && abs(panDelta.x) > 0.25f) {
+                                        val frac = (ch.position.x / w).coerceIn(0.05f, 0.95f)
+                                        latestUpdateSplit(frac)
+                                        if (ch.positionChanged()) ch.consume()
+                                    } else if (zoomScale > 1.02f && (abs(panDelta.x) > 0.25f || abs(panDelta.y) > 0.25f)) {
+                                        val maxX = (w * (zoomScale - 1f)) * 0.5f
+                                        val maxY = (h * (zoomScale - 1f)) * 0.5f
+                                        panOffset = Offset(
+                                            x = (panOffset.x + panDelta.x).coerceIn(-maxX, maxX),
+                                            y = (panOffset.y + panDelta.y).coerceIn(-maxY, maxY)
+                                        )
+                                        if (ch.positionChanged()) ch.consume()
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+
+                            if (zoomScale < 1.02f) {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
                             }
                         }
                     },
@@ -443,26 +546,33 @@ private fun DarkroomCanvasSection(
                         CircularProgressIndicator(color = MaterialTheme.colorScheme.secondary)
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Mensintesis fisika optik & emulsi film via Gemini Nano Banana 2.1 (30–60 detik)...",
+                            text = "Mensintesis fisika optik & emulsi film via Gemini AI (30–60 detik)...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 } else if (activeOutputBitmap != null) {
+                    val zoomLayerMod = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = panOffset.x
+                            translationY = panOffset.y
+                        }
+
                     Image(
                         bitmap = activeOutputBitmap.asImageBitmap(),
                         contentDescription = "Pratinjau hasil optik G-ColorLab",
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = zoomLayerMod,
                         contentScale = ContentScale.Fit
                     )
 
-                    // Split Before/After Loupe Overlay
+                    // Split Before/After Loupe Overlay (synced to zoom/pan layer + viewport-aligned split divider)
                     val origBmp = editorState.originalPreviewBitmap
                     if (editorState.showBeforeAfterSplit && origBmp != null) {
                         val split = editorState.splitFraction
-                        Image(
-                            bitmap = origBmp.asImageBitmap(),
-                            contentDescription = "Foto asli sebelum diproses",
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .drawWithContent {
@@ -476,8 +586,38 @@ private fun DarkroomCanvasSection(
                                         end = Offset(lineX, size.height),
                                         strokeWidth = 2.dp.toPx()
                                     )
-                                },
-                            contentScale = ContentScale.Fit
+                                }
+                        ) {
+                            Image(
+                                bitmap = origBmp.asImageBitmap(),
+                                contentDescription = "Foto asli sebelum diproses",
+                                modifier = zoomLayerMod,
+                                contentScale = ContentScale.Fit
+                            )
+                        }
+                    }
+                }
+
+                // Top-Left Zoom Loupe Badge (visible when zoomed in > 1.02x; tap or double-tap canvas to reset)
+                if (zoomScale > 1.02f) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.secondary),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .clickable {
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            }
+                            .testTag("zoom_loupe_reset_badge")
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.1fx • Ketuk 2× Reset", zoomScale),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -711,7 +851,9 @@ private fun DarkroomControlsSection(
     onRunSceneAiMatch: () -> Unit,
     onRunGenerativeFilm: () -> Unit,
     onToggleGenerativeOutput: (Boolean) -> Unit,
-    onOpenSaveRecipeDialog: () -> Unit
+    onOpenSaveRecipeDialog: () -> Unit,
+    onRequestExportCubeLut: () -> Unit,
+    onExportPanoramaCarousel: () -> Unit
 ) {
     // 1. Camera Brand Selector Tabs (Leica, Ricoh GR, Fujifilm, Hasselblad, Custom)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -890,7 +1032,7 @@ private fun DarkroomControlsSection(
                 ) {
                     Icon(Icons.Filled.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Simpan Resep")
+                    Text("Simpan Resep Baru")
                 }
             }
 
@@ -982,6 +1124,71 @@ private fun DarkroomControlsSection(
                     checked = s.opticalFrameStamp,
                     onCheckedChange = { checked -> onUpdateSliders { it.copy(opticalFrameStamp = checked) } },
                     modifier = Modifier.testTag("switch_optical_frame")
+                )
+            }
+        }
+    }
+
+    // 5. Pro Cinema & Exhibition Export Suite (3D LUT .cube + Seamless 65:24 -> 4:5 XPan Carousel)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = MaterialTheme.shapes.large
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Ekspor Studio & Pameran (Zero-Permission)",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+            Text(
+                text = "Ekspor matriks warna Oklab 33×33×33 (.cube) untuk DaVinci/Premiere/Lightroom atau pecah panorama XPan 65:24 menjadi slide carousel 4:5 tanpa sambungan + bingkai Obsidian Matte.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onRequestExportCubeLut,
+                enabled = !editorState.isExportingMaster,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("btn_export_cube_lut")
+            ) {
+                Icon(
+                    Icons.Filled.GridOn,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    "Ekspor 3D LUT (.cube)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            Button(
+                onClick = onExportPanoramaCarousel,
+                enabled = !editorState.isExportingMaster,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("btn_export_xpan_carousel")
+            ) {
+                Icon(
+                    Icons.Filled.ViewCarousel,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    "Ekspor Carousel Panorama (4:5)",
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }

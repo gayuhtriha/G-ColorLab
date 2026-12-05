@@ -23,4 +23,8 @@
     <string name="ai_endpoint_action_save">Simpan</string>
     <string name="ai_endpoint_action_reset">Reset ke Default</string>
     <string name="ai_endpoint_action_cancel">Batal</string>
+    <string name="shortcut_camera_short">Locked-ISP Camera</string>
+    <string name="shortcut_camera_long">Buka Locked-ISP Camera</string>
+    <string name="shortcut_darkroom_short">Optical Darkroom</string>
+    <string name="shortcut_darkroom_long">Buka Optical Darkroom</string>
 </resources>

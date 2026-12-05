@@ -150,9 +150,13 @@ object CuratedCameraProfiles {
     }
 
     fun createInitialStockExternalProfile(): SourceSensorDnaEntity {
-        val brand = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
-        val model = Build.MODEL
-        val sig = "${Build.MANUFACTURER.lowercase()}_${Build.MODEL.lowercase()}_stock"
+        val brand = (Build.MANUFACTURER ?: "Android").replaceFirstChar { it.uppercase() }
+        val model = Build.MODEL ?: "Device"
+        val (sig, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = brand,
+            model = model,
+            software = ""
+        )
         val chroma12 = BandHslShift.upgradeArrayTo12Bands(
             floatArrayOf(1.06f, 1.09f, 1.18f, 1.08f, 1.15f, 1.07f),
             1.0f

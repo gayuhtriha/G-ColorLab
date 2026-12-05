@@ -13,7 +13,15 @@ enum class CameraBrandSystem(val displayName: String, val badgeCode: String) {
     HASSELBLAD("Hasselblad", "HNCS"),
     KODAK("Kodak Film", "KODAK"),
     ILFORD("Ilford B&W", "ILFORD"),
-    CUSTOM_USER("Resep Kustom", "USER")
+    CUSTOM_USER("Resep Kustom", "USER");
+
+    companion object {
+        fun fromVaultOrFallback(raw: String?): CameraBrandSystem {
+            if (raw.isNullOrBlank()) return CUSTOM_USER
+            val normalized = raw.trim().uppercase(java.util.Locale.US)
+            return entries.firstOrNull { it.name == normalized } ?: CUSTOM_USER
+        }
+    }
 }
 
 enum class PipelineSourceType(val label: String) {
@@ -54,8 +62,33 @@ enum class SensorTextureType(val label: String) {
     HASSELBLAD_PURE_16BIT("Hasselblad Ultra-Clean 16-Bit"),
     KODAK_PORTRA_TGRAIN("Kodak Portra Tabular T-Grain"),
     KODAK_GOLD_HALIDE("Kodak Gold 200 Silver Halide"),
-    ILFORD_HP5_CUBIC_400("Ilford HP5 Plus Cubic 400")
+    ILFORD_HP5_CUBIC_400("Ilford HP5 Plus Cubic 400");
+
+    companion object {
+        fun defaultForBrand(brand: CameraBrandSystem): SensorTextureType = when (brand) {
+            CameraBrandSystem.LEICA -> LEICA_FINE_CMOS
+            CameraBrandSystem.RICOH_GR -> RICOH_SLIDE_GRIT
+            CameraBrandSystem.FUJIFILM -> FUJI_XTRANS_6X6
+            CameraBrandSystem.HASSELBLAD -> HASSELBLAD_PURE_16BIT
+            CameraBrandSystem.KODAK -> KODAK_PORTRA_TGRAIN
+            CameraBrandSystem.ILFORD -> ILFORD_HP5_CUBIC_400
+            CameraBrandSystem.CUSTOM_USER -> LEICA_FINE_CMOS
+        }
+
+        fun fromVaultOrBrandFallback(
+            raw: String?,
+            brand: CameraBrandSystem = CameraBrandSystem.CUSTOM_USER
+        ): SensorTextureType {
+            if (!raw.isNullOrBlank()) {
+                val normalized = raw.trim().uppercase(java.util.Locale.US)
+                entries.firstOrNull { it.name == normalized }?.let { return it }
+            }
+            return defaultForBrand(brand)
+        }
+    }
 }
+
+typealias MicroTextureType = SensorTextureType
 
 enum class CameraAspectMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
     CLASSIC_3_2("3:2 Rangefinder", 3f, 2f),

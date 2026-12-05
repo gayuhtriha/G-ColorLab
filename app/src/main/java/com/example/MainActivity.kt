@@ -126,6 +126,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
     val cameraFeedback by viewModel.cameraFeedback.collectAsStateWithLifecycle()
     val editorState by viewModel.editorState.collectAsStateWithLifecycle()
     val vaultMessage by viewModel.vaultMessage.collectAsStateWithLifecycle()
+    val aiEndpointConfig by viewModel.aiEndpointConfig.collectAsStateWithLifecycle()
 
     // BackHandler on secondary tabs returns cleanly to STUDIO_HUB
     BackHandler(enabled = currentTab != AppTab.STUDIO_HUB) {
@@ -210,6 +211,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             personalTaste = personalTaste,
                             savedEdits = savedEdits,
                             vaultMessage = vaultMessage,
+                            aiEndpointConfig = aiEndpointConfig,
                             onDismissVaultMessage = viewModel::clearVaultMessage,
                             onNavigateTab = viewModel::selectTab,
                             onImportPhotosToEditor = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = true) },
@@ -218,7 +220,9 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                                 viewModel.selectTab(AppTab.DARKROOM_EDITOR)
                             },
                             onExportVault = viewModel::exportGclabVaultToUri,
-                            onImportVault = viewModel::importGclabVaultFromUri
+                            onImportVault = viewModel::importGclabVaultFromUri,
+                            onSaveAiEndpoints = viewModel::saveAiEndpointOverrides,
+                            onResetAiEndpoints = viewModel::resetAiEndpointOverrides
                         )
 
                         AppTab.DNA_LAB -> DnaLabScreen(

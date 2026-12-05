@@ -14,4 +14,13 @@
     <string name="cd_shutter_button">Ambil foto dengan karakter kamera aktif</string>
     <string name="cd_switch_camera">Ganti kamera depan atau belakang</string>
     <string name="cd_compare_split">Tahan atau geser untuk membandingkan foto sebelum dan sesudah</string>
+    <string name="cd_ai_endpoint_settings">Pengaturan Endpoint AI</string>
+    <string name="ai_endpoint_settings_title">Pengaturan Endpoint AI</string>
+    <string name="ai_endpoint_settings_subtitle">Ganti nama model Gemini kapan saja di masa depan tanpa perlu mem-build ulang APK. Kosongkan atau tekan Reset untuk kembali ke default.</string>
+    <string name="ai_endpoint_label_primary">Model Distilasi Utama</string>
+    <string name="ai_endpoint_label_fallback">Model Failover Cepat</string>
+    <string name="ai_endpoint_label_image">Model Sintesis Gambar</string>
+    <string name="ai_endpoint_action_save">Simpan</string>
+    <string name="ai_endpoint_action_reset">Reset ke Default</string>
+    <string name="ai_endpoint_action_cancel">Batal</string>
 </resources>

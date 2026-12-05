@@ -175,14 +175,13 @@ object ExifAndVaultManager {
             software.contains("G-ColorLab", ignoreCase = true) ||
             userComment.contains(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, ignoreCase = true)
 
-        // Generic software-tag signature grouping (identifies camera app pipeline without OEM bias)
-        val swClean = software.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(18)
-        val baseHwKey = "${make.lowercase()}_${model.lowercase()}".replace(Regex("[^a-z0-9_]+"), "_")
-        val (sigKey, sourceLabel) = when {
-            isInternal -> CuratedCameraProfiles.INTERNAL_PIPELINE_KEY to "Kamera Internal G-ColorLab"
-            swClean.isNotBlank() -> "${baseHwKey}_sw_${swClean}" to "Kamera ($software • $model)"
-            else -> "${baseHwKey}_stock" to "Kamera Bawaan $make $model"
-        }
+        val (sigKey, sourceLabel) = buildSourceSignatureKey(
+            make = make,
+            model = model,
+            software = software,
+            userComment = userComment,
+            forceInternalPipeline = isInternal
+        )
 
         val subLens = classifySubLens(
             focal35mm = focal35,
@@ -265,6 +264,14 @@ object ExifAndVaultManager {
                 ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                 ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
                 ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
             }
 
             val curLongest = max(raw.width, raw.height)
@@ -358,6 +365,11 @@ object ExifAndVaultManager {
                         exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, info.focalLength35mm.toString())
                     }
                 }
+                // Explicitly lock TAG_ORIENTATION to ORIENTATION_NORMAL ("1") and upright pixel dimensions
+                // because pixels in bitmapToWrite have already been physically oriented, preventing double-rotation.
+                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, bitmapToWrite.width.toString())
+                exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, bitmapToWrite.height.toString())
                 exif.setAttribute(ExifInterface.TAG_COLOR_SPACE, if (preferWideGamutP3) "65535" else "1")
                 exif.saveAttributes()
             } catch (_: Exception) {
@@ -436,8 +448,13 @@ object ExifAndVaultManager {
         }
         root.put("sources", srcArr)
 
+        val builtInFactoryRefCounts = CuratedCameraProfiles.builtInTargetProfiles()
+            .associate { it.id to it.referenceSampleCount }
         val tgtArr = JSONArray()
-        targets.filter { !it.isBuiltIn || it.referenceSampleCount > 165 || it.isCustomRecipe }.forEach { t ->
+        targets.filter { t ->
+            val factoryCount = builtInFactoryRefCounts[t.id]
+            !t.isBuiltIn || t.isCustomRecipe || (factoryCount != null && t.referenceSampleCount > factoryCount)
+        }.forEach { t ->
             tgtArr.put(
                 JSONObject().apply {
                     put("id", t.id)
@@ -499,6 +516,180 @@ object ExifAndVaultManager {
             )
         }
         return root.toString(2)
+    }
+
+    // --- Pure Deterministic EXIF Software & SignatureKey Deduplication (Zero OEM Hardcoding) ---
+    private val PAREN_OR_BRACKET_REGEX = Regex("\\([^)]*\\)|\\[[^]]*\\]")
+    // Matches dotted version numbers anywhere: "1.52.1", "v8.2", "9.2.14_V11.0", "3.4.1-rc2", "1.0.540104767zd"
+    private val DOTTED_VERSION_REGEX = Regex("(?i)(?:\\bv?|_v?|(?<=[a-z]))\\d+(?:\\.\\d+)+[a-z0-9._\\-]*")
+    // Matches explicit version/release/build markers: "v8", "ver 2", "version 10", "r18", "rc2", "build 402", "beta3"
+    private val EXPLICIT_VER_TOKEN_REGEX = Regex(
+        "(?i)(?:\\b|_)(?:v|ver|version|rev|rel|r|rc|build|code|alpha|beta)[._\\-\\s]*\\d+[a-z0-9._\\-]*"
+    )
+    // Matches trailing pure build integers after an alphabetic word: "OpenCamera 102" -> "OpenCamera"
+    private val TRAILING_BUILD_NUM_REGEX = Regex("(?i)(?<=[a-z])\\s+\\d{2,}\\b")
+    // Structural OS/ROM firmware build-fingerprint patterns placed in TAG_SOFTWARE by stock camera HALs
+    private val AOSP_BUILD_ID_REGEX = Regex("^[A-Z0-9]{2,6}\\d\\.\\d{5,}\\.\\d+[A-Z0-9._\\-]*$")
+    private val ROM_BUILD_ID_REGEX = Regex("^(?:OS|V|RKQ|SKQ|TKQ|UKQ|VKQ)\\d+(?:\\.\\d+){2,}\\.[A-Z]{4,}[A-Z0-9._\\-]*$")
+    private val BASEBAND_BUILD_REGEX = Regex("^[A-Z]\\d{3,4}[A-Z]{2,5}\\d[A-Z0-9]{3,}$")
+
+    fun sanitizeHardwareToken(raw: String?): String {
+        val cleaned = raw.orEmpty()
+            .trim()
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+        return cleaned.ifBlank { "unknown" }
+    }
+
+    /**
+     * Normalizes EXIF `Software` into a version-invariant 3rd-party app base slug (e.g.,
+     * `"OpenCamera 1.52.1"` & `"OpenCamera 1.53.0"` -> `"opencamera"`, `"ProShot v8.2"` -> `"proshot"`).
+     * Returns `null` when `rawSoftware` is empty or is a structural OS/firmware build ID so stock
+     * camera captures consistently map to `*_stock`.
+     */
+    fun normalizeThirdPartySoftwareSlug(
+        rawSoftware: String?,
+        make: String = "",
+        model: String = ""
+    ): String? {
+        val trimmed = rawSoftware?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+
+        // Structural firmware/OS build fingerprint check (keeps stock camera unified across OTA updates)
+        val upperNoSpace = trimmed.replace(" ", "")
+        if (AOSP_BUILD_ID_REGEX.matches(upperNoSpace) ||
+            ROM_BUILD_ID_REGEX.matches(upperNoSpace) ||
+            BASEBAND_BUILD_REGEX.matches(upperNoSpace)
+        ) {
+            return null
+        }
+
+        val makeSlug = sanitizeHardwareToken(make)
+        val modelSlug = sanitizeHardwareToken(model)
+
+        var working = trimmed
+            .replace("HDR+", "hdrplus", ignoreCase = true)
+            .replace(PAREN_OR_BRACKET_REGEX, " ")
+        working = DOTTED_VERSION_REGEX.replace(working, " ")
+        working = EXPLICIT_VER_TOKEN_REGEX.replace(working, " ")
+        working = TRAILING_BUILD_NUM_REGEX.replace(working, " ")
+
+        val slug = working
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(24)
+            .trim('_')
+
+        // Reject empty, pure-numeric, or bare hardware/OS echo strings
+        if (slug.isBlank() ||
+            slug.none { it in 'a'..'z' } ||
+            slug == "android" ||
+            slug == "camera" ||
+            slug == "mediatek_camera_applicat" ||
+            slug == makeSlug ||
+            slug == modelSlug ||
+            slug == "${makeSlug}_${modelSlug}"
+        ) {
+            return null
+        }
+        return slug
+    }
+
+    private fun extractCleanAppDisplayName(rawSoftware: String, fallbackSlug: String): String {
+        var display = rawSoftware.trim()
+            .replace(PAREN_OR_BRACKET_REGEX, " ")
+        display = DOTTED_VERSION_REGEX.replace(display, " ")
+        display = EXPLICIT_VER_TOKEN_REGEX.replace(display, " ")
+        display = TRAILING_BUILD_NUM_REGEX.replace(display, " ")
+        val collapsed = display.replace(Regex("[_\\s]+"), " ").trim()
+        return collapsed.ifBlank {
+            fallbackSlug.replace('_', ' ').replaceFirstChar { it.uppercase(Locale.US) }
+        }
+    }
+
+    /**
+     * Canonical Source Sensor DNA `signatureKey` generator:
+     * 1. Internal Locked-ISP Camera -> `"GCOLORLAB_LOCKED_ISP_V1"`
+     * 2. 3rd-Party Camera App -> `"<make>_<model>_3p_<app_base>"` (version-stripped)
+     * 3. Stock Device Camera -> `"<make>_<model>_stock"`
+     */
+    fun buildSourceSignatureKey(
+        make: String,
+        model: String,
+        software: String,
+        userComment: String = "",
+        forceInternalPipeline: Boolean = false
+    ): Pair<String, String> {
+        val isInternal = forceInternalPipeline ||
+            software.contains("G-ColorLab", ignoreCase = true) ||
+            userComment.contains(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, ignoreCase = true)
+        if (isInternal) {
+            return CuratedCameraProfiles.INTERNAL_PIPELINE_KEY to "Kamera Internal G-ColorLab"
+        }
+
+        val makeSlug = sanitizeHardwareToken(make)
+        val modelSlug = sanitizeHardwareToken(model)
+        val baseHwKey = if (modelSlug.startsWith("${makeSlug}_")) {
+            modelSlug
+        } else {
+            "${makeSlug}_${modelSlug}"
+        }
+
+        val appSlug = normalizeThirdPartySoftwareSlug(software, make, model)
+        return if (appSlug != null) {
+            val cleanAppLabel = extractCleanAppDisplayName(software, appSlug)
+            "${baseHwKey}_3p_${appSlug}" to "Kamera ($cleanAppLabel • ${model.trim()})"
+        } else {
+            val cleanMake = make.trim().ifBlank { "Android" }
+            val cleanModel = model.trim().ifBlank { "Device" }
+            "${baseHwKey}_stock" to "Kamera Bawaan $cleanMake $cleanModel"
+        }
+    }
+
+    /**
+     * Normalizes imported or legacy `exifSignatureKey` strings so legacy `*_sw_<app_ver>` keys
+     * or versioned `*_3p_<app_ver>` keys seamlessly deduplicate into canonical `*_3p_<app_base>`.
+     */
+    fun normalizeImportedSignatureKey(rawSig: String): String {
+        val trimmed = rawSig.trim().take(120)
+        if (trimmed.isBlank()) return ""
+        if (trimmed.equals(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, ignoreCase = true)) {
+            return CuratedCameraProfiles.INTERNAL_PIPELINE_KEY
+        }
+
+        val lower = trimmed.lowercase(Locale.US)
+        val marker3p = lower.indexOf("_3p_")
+        val markerSw = lower.indexOf("_sw_")
+        val splitIdx = when {
+            marker3p > 0 -> marker3p to 4
+            markerSw > 0 -> markerSw to 4
+            else -> null
+        }
+
+        if (splitIdx != null) {
+            val (idx, markerLen) = splitIdx
+            val hwPart = lower.substring(0, idx).replace(Regex("[^a-z0-9]+"), "_").trim('_')
+            val rawAppPart = lower.substring(idx + markerLen).replace('_', '.')
+            val spaceAppPart = lower.substring(idx + markerLen)
+                .replace(Regex("(?<=\\d)_(?=\\d)"), ".")
+                .replace('_', ' ')
+            val slug = normalizeThirdPartySoftwareSlug(spaceAppPart)
+                ?: normalizeThirdPartySoftwareSlug(rawAppPart)
+            return if (slug != null) {
+                "${hwPart}_3p_${slug}"
+            } else {
+                "${hwPart}_stock"
+            }
+        }
+
+        if (lower.endsWith("_stock")) {
+            val hwPart = lower.removeSuffix("_stock").replace(Regex("[^a-z0-9]+"), "_").trim('_')
+            return if (hwPart.isNotBlank()) "${hwPart}_stock" else "unknown_device_stock"
+        }
+
+        return lower.replace(Regex("[^a-z0-9_]+"), "_").trim('_')
     }
 
     @RequiresApi(Build.VERSION_CODES.O)

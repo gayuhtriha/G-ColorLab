@@ -85,7 +85,9 @@ data class SceneAutoAdaptAiResult(
     val sceneReasoningIndonesian: String
 )
 
-class OpticalAiService {
+class OpticalAiService(
+    private val endpointProvider: () -> AiEndpointConfigState = { AiEndpointConfigState() }
+) {
 
     private val sourceDnaSchema = Schema.obj(
         properties = mapOf(
@@ -163,35 +165,50 @@ class OpticalAiService {
         }
     }
 
-    // Lazy initialization per firebase-ai-logic-android requirements
-    private val primarySourceModel by lazy {
-        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(sourceDnaSchema, ThinkingLevel.LOW))
-    }
-    private val fallbackSourceModel by lazy {
-        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(sourceDnaSchema, ThinkingLevel.MINIMAL))
+    // Keyed lazy cache: never touches Firebase.ai at construction time, and switches immediately
+    // whenever the user overrides an endpoint in UI or Remote Config activates a newer model ID.
+    private val modelCache = java.util.concurrent.ConcurrentHashMap<String, GenerativeModel>()
+
+    private fun resolveJsonModelPair(
+        schemaKey: String,
+        schema: Schema
+    ): Pair<GenerativeModel, GenerativeModel> {
+        val cfg = endpointProvider()
+        val primaryId = AiModelEndpointConfig.sanitizeModelName(cfg.effectivePrimaryModel)
+            ?: AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL
+        val fallbackId = AiModelEndpointConfig.sanitizeModelName(cfg.effectiveFallbackModel)
+            ?: AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL
+
+        val primaryLevel = AiModelEndpointConfig.resolveSafeThinkingLevel(primaryId)
+        val fallbackLevel = AiModelEndpointConfig.resolveSafeThinkingLevel(fallbackId)
+
+        val primary = modelCache.getOrPut("json:$schemaKey:$primaryId:$primaryLevel") {
+            Firebase.ai.generativeModel(
+                modelName = primaryId,
+                generationConfig = jsonModelConfig(schema, primaryLevel)
+            )
+        }
+        val fallback = modelCache.getOrPut("json:$schemaKey:$fallbackId:$fallbackLevel") {
+            Firebase.ai.generativeModel(
+                modelName = fallbackId,
+                generationConfig = jsonModelConfig(schema, fallbackLevel)
+            )
+        }
+        return primary to fallback
     }
 
-    private val primaryTargetModel by lazy {
-        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(targetDnaSchema, ThinkingLevel.LOW))
-    }
-    private val fallbackTargetModel by lazy {
-        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(targetDnaSchema, ThinkingLevel.MINIMAL))
-    }
-
-    private val primarySceneModel by lazy {
-        Firebase.ai.generativeModel("gemini-4-hydrogen", generationConfig = jsonModelConfig(sceneAdaptSchema, ThinkingLevel.LOW))
-    }
-    private val fallbackSceneModel by lazy {
-        Firebase.ai.generativeModel("gemini-3.5-flash-lite", generationConfig = jsonModelConfig(sceneAdaptSchema, ThinkingLevel.MINIMAL))
-    }
-
-    private val generativeFilmModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-nano-banana-2.1",
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.IMAGE)
-            }
-        )
+    private fun resolveGenerativeFilmModel(): GenerativeModel {
+        val cfg = endpointProvider()
+        val imageModelId = AiModelEndpointConfig.sanitizeModelName(cfg.effectiveImageModel)
+            ?: AiModelEndpointConfig.DEFAULT_IMAGE_MODEL
+        return modelCache.getOrPut("image:$imageModelId") {
+            Firebase.ai.generativeModel(
+                modelName = imageModelId,
+                generationConfig = generationConfig {
+                    responseModalities = listOf(ResponseModality.IMAGE)
+                }
+            )
+        }
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -295,6 +312,7 @@ class OpticalAiService {
                 )
             }
 
+            val (primarySourceModel, fallbackSourceModel) = resolveJsonModelPair("source", sourceDnaSchema)
             runWithFallback(primarySourceModel, fallbackSourceModel) { model ->
                 val buf = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
@@ -377,6 +395,7 @@ class OpticalAiService {
                 )
             }
 
+            val (primaryTargetModel, fallbackTargetModel) = resolveJsonModelPair("target", targetDnaSchema)
             runWithFallback(primaryTargetModel, fallbackTargetModel) { model ->
                 val buf = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
@@ -443,6 +462,7 @@ class OpticalAiService {
             )
         }
 
+        val (primarySceneModel, fallbackSceneModel) = resolveJsonModelPair("scene", sceneAdaptSchema)
         val jsonStr = runWithFallback(primarySceneModel, fallbackSceneModel) { model ->
             val buf = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
@@ -488,8 +508,9 @@ class OpticalAiService {
             }
         }
 
+        val imageModel = resolveGenerativeFilmModel()
         return withTimeout(IMAGE_GEN_TIMEOUT_MS) {
-            val response = generativeFilmModel.generateContent(
+            val response = imageModel.generateContent(
                 content {
                     image(scaledInput)
                     text(instruction)

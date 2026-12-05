@@ -12,6 +12,8 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiEndpointConfigState
+import com.example.ai.AiModelEndpointManager
 import com.example.ai.OpticalAiService
 import com.example.data.CuratedCameraProfiles
 import com.example.data.ExifAndVaultManager
@@ -123,7 +125,10 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val database = GColorLabDatabase.getInstance(application)
     private val repository = GColorLabRepository(database.dao())
-    private val aiService = OpticalAiService()
+    private val aiEndpointManager = AiModelEndpointManager(application)
+    private val aiService = OpticalAiService { aiEndpointManager.configState.value }
+
+    val aiEndpointConfig: StateFlow<AiEndpointConfigState> = aiEndpointManager.configState
 
     val sourceProfiles: StateFlow<List<SourceSensorDnaEntity>> = repository.sourceProfiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -187,6 +192,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            launch { aiEndpointManager.fetchRemoteConfigIfAvailableAsync() }
             val caps = withContext(Dispatchers.Default) {
                 DeviceCapabilityResolver.discover(application)
             }
@@ -255,6 +261,29 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearVaultMessage() {
         _vaultMessage.value = null
+    }
+
+    fun saveAiEndpointOverrides(
+        primaryInput: String,
+        fallbackInput: String,
+        imageInput: String
+    ): Result<AiEndpointConfigState> {
+        return runCatching {
+            val updated = aiEndpointManager.saveUserOverrides(
+                primaryInput = primaryInput,
+                fallbackInput = fallbackInput,
+                imageInput = imageInput
+            )
+            _vaultMessage.value =
+                "Endpoint AI aktif: ${updated.effectivePrimaryModel} • ${updated.effectiveFallbackModel} • ${updated.effectiveImageModel}"
+            updated
+        }
+    }
+
+    fun resetAiEndpointOverrides() {
+        val updated = aiEndpointManager.resetUserOverridesToDefault()
+        _vaultMessage.value =
+            "Endpoint AI dikembalikan ke default (${updated.effectivePrimaryModel} • ${updated.effectiveFallbackModel} • ${updated.effectiveImageModel})."
     }
 
     fun clearEditorBanner() {

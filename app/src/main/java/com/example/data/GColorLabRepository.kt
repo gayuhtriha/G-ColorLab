@@ -60,10 +60,21 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                 }
             return internal to true
         }
-        val exact = dao.findSourceBySignature(exif.exifSignatureKey)
+        val canonicalKey = ExifAndVaultManager.normalizeImportedSignatureKey(exif.exifSignatureKey)
+        val exact = dao.findSourceBySignature(canonicalKey) ?: dao.findSourceBySignature(exif.exifSignatureKey)
         if (exact != null) return exact to true
 
         val all = dao.getAllSourceProfilesOnce()
+        // Seamless auto-upgrade if an older database row used a legacy _sw_ versioned key
+        val migratedMatch = all.firstOrNull {
+            ExifAndVaultManager.normalizeImportedSignatureKey(it.exifSignatureKey) == canonicalKey
+        }
+        if (migratedMatch != null) {
+            val migrated = migratedMatch.copy(exifSignatureKey = canonicalKey)
+            dao.upsertSourceProfile(migrated)
+            return migrated to true
+        }
+
         val fallback = all.firstOrNull { it.pipelineType == PipelineSourceType.EXTERNAL_GALLERY_APP.name }
             ?: all.firstOrNull()
             ?: CuratedCameraProfiles.createInitialStockExternalProfile()
@@ -90,10 +101,18 @@ class GColorLabRepository(private val dao: GColorLabDao) {
             return dao.findInternalCameraProfile() ?: CuratedCameraProfiles.createInitialInternalSourceProfile()
         }
 
+        val canonicalSig = if (isInternalPipeline) {
+            CuratedCameraProfiles.INTERNAL_PIPELINE_KEY
+        } else {
+            ExifAndVaultManager.normalizeImportedSignatureKey(signatureKey).ifBlank { signatureKey }
+        }
+
         val existing = if (isInternalPipeline) {
             dao.findInternalCameraProfile()
         } else {
-            dao.findSourceBySignature(signatureKey)
+            dao.findSourceBySignature(canonicalSig) ?: dao.getAllSourceProfilesOnce().firstOrNull {
+                ExifAndVaultManager.normalizeImportedSignatureKey(it.exifSignatureKey) == canonicalSig
+            }
         }
 
         val addedCount = sampleStats.size
@@ -198,7 +217,7 @@ class GColorLabRepository(private val dao: GColorLabDao) {
             profileName = displayLabel,
             pipelineType = if (isInternalPipeline) PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
             else PipelineSourceType.EXTERNAL_GALLERY_APP.name,
-            exifSignatureKey = signatureKey,
+            exifSignatureKey = canonicalSig,
             sampleCount = 0,
             maturityScore = 20,
             wbTempBias = measuredWbTemp,
@@ -229,6 +248,7 @@ class GColorLabRepository(private val dao: GColorLabDao) {
 
         val updated = base.copy(
             profileName = existing?.profileName ?: displayLabel,
+            exifSignatureKey = canonicalSig,
             sampleCount = totalCount,
             maturityScore = maturity,
             wbTempBias = (base.wbTempBias * oldW + measuredWbTemp * newW) / sumW,
@@ -501,8 +521,12 @@ class GColorLabRepository(private val dao: GColorLabDao) {
     }
 
     /**
-     * Restores .gclab vaults with strict security sanitization and full gcolorlab_vault_v1 backward compatibility
-     * (automatically upgrading legacy 6-band CSV/HSL profiles to 12-band and filling v2 ISP metrics with safe defaults).
+     * Restores .gclab vaults via Non-Destructive Upsert / Merge:
+     * - Updates matching SourceSensorDna (by normalized exifSignatureKey) or TargetCameraDna (by id)
+     *   and inserts new entries WITHOUT deleting any other locally trained user profiles.
+     * - Strictly protects all 15 `isBuiltIn = true` factory presets against tampering/deletion.
+     * - Recognizes all CameraBrandSystem (including KODAK & ILFORD) and all 7 MicroTextureType values,
+     *   while remaining 100% backward-compatible with legacy 6-band gcolorlab_vault_v1 files.
      */
     suspend fun restoreVaultJson(rawJson: String): Int {
         if (rawJson.length > MAX_VAULT_CHARS) {
@@ -512,35 +536,47 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         if (root.optString("format") != "gcolorlab_vault_v1") {
             throw IllegalArgumentException("Format berkas .gclab tidak dikenali.")
         }
-        val builtInIds = CuratedCameraProfiles.builtInTargetProfiles().map { it.id }.toSet()
+        val builtInMap = CuratedCameraProfiles.builtInTargetProfiles().associateBy { it.id }
         var restoredItems = 0
+        var preferredActiveSourceId: Long? = null
 
         val srcArr = root.optJSONArray("sources")
         if (srcArr != null) {
             val count = min(srcArr.length(), MAX_VAULT_ARRAY_ITEMS)
             for (i in 0 until count) {
                 val o = srcArr.getJSONObject(i)
-                val sig = o.optString("exifSignatureKey", "").trim().take(120)
+                val rawSig = o.optString("exifSignatureKey", "").trim().take(120)
+                val sig = ExifAndVaultManager.normalizeImportedSignatureKey(rawSig)
                 if (sig.isBlank()) continue
-                val existing = dao.findSourceBySignature(sig)
-                val safePipeline = runCatching { PipelineSourceType.valueOf(o.optString("pipelineType")) }
-                    .getOrDefault(PipelineSourceType.EXTERNAL_GALLERY_APP).name
+
+                val isInternal = sig == CuratedCameraProfiles.INTERNAL_PIPELINE_KEY
+                val existing = if (isInternal) {
+                    dao.findInternalCameraProfile() ?: dao.findSourceBySignature(sig)
+                } else {
+                    dao.findSourceBySignature(sig) ?: dao.getAllSourceProfilesOnce().firstOrNull {
+                        ExifAndVaultManager.normalizeImportedSignatureKey(it.exifSignatureKey) == sig
+                    }
+                }
+
+                // Enforce single INTERNAL_LOCKED_CAMERA invariant; all other keys use EXTERNAL_GALLERY_APP
+                val resolvedPipeline = if (isInternal) {
+                    PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
+                } else {
+                    PipelineSourceType.EXTERNAL_GALLERY_APP.name
+                }
 
                 val rawSkinDeg = clampVaultFloat(o.optDouble("skinHueCenterDeg", 52.0), 52f, 0f, 72f)
                 val resolvedSkinDeg = OklabAndStatsAnalyzer.resolveSkinHueCenter(rawSkinDeg)
                 val oversharpen = clampVaultFloat(o.optDouble("digitalOversharpenIndex", 0.4), 0.4f, 0f, 1.0f)
                 val plasticity = clampVaultFloat(o.optDouble("denoisingPlasticityIndex", 0.4), 0.4f, 0f, 1.0f)
+                val wantsActive = o.optBoolean("isActiveDefault", false)
 
                 val entity = SourceSensorDnaEntity(
                     id = existing?.id ?: 0L,
                     profileName = o.optString("profileName", "Profil Sensor").trim().take(80).ifBlank { "Profil Sensor" },
-                    pipelineType = if (sig == CuratedCameraProfiles.INTERNAL_PIPELINE_KEY) {
-                        PipelineSourceType.INTERNAL_LOCKED_CAMERA.name
-                    } else {
-                        safePipeline
-                    },
+                    pipelineType = resolvedPipeline,
                     exifSignatureKey = sig,
-                    sampleCount = o.optInt("sampleCount", 1).coerceIn(1, 100_000),
+                    sampleCount = o.optInt("sampleCount", 1).coerceIn(0, 100_000),
                     maturityScore = o.optInt("maturityScore", 50).coerceIn(0, 100),
                     wbTempBias = clampVaultFloat(o.optDouble("wbTempBias", 0.0), 0f, -0.35f, 0.35f),
                     wbTintBias = clampVaultFloat(o.optDouble("wbTintBias", 0.0), 0f, -0.35f, 0.35f),
@@ -565,7 +601,7 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                     skinHueCenterDeg = resolvedSkinDeg,
                     skinChromaScale = clampVaultFloat(o.optDouble("skinChromaScale", 1.0), 1f, 0.70f, 1.40f),
                     aiDistilledSummary = o.optString("aiDistilledSummary", "Dipulihkan dari brankas .gclab").take(400),
-                    isActiveDefault = o.optBoolean("isActiveDefault", false),
+                    isActiveDefault = existing?.isActiveDefault ?: false,
                     haloOvershootIndex = clampVaultFloat(
                         o.optDouble("haloOvershootIndex", (oversharpen * 0.85f).toDouble()),
                         0.35f,
@@ -581,8 +617,19 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                     skinBiasDeltaL = clampVaultFloat(o.optDouble("skinBiasDeltaL", 0.0), 0f, -0.12f, 0.12f),
                     skinBiasDeltaChroma = clampVaultFloat(o.optDouble("skinBiasDeltaChroma", 0.0), 0f, -0.06f, 0.06f)
                 )
-                dao.upsertSourceProfile(entity)
+                val savedRowId = dao.upsertSourceProfile(entity)
+                val effectiveId = if (entity.id != 0L) entity.id else savedRowId
+                if (wantsActive && preferredActiveSourceId == null) {
+                    preferredActiveSourceId = effectiveId
+                }
                 restoredItems++
+            }
+
+            // Guarantee exactly one active default SourceSensorDna without wiping local profiles
+            val allSourcesAfter = dao.getAllSourceProfilesOnce()
+            if (allSourcesAfter.isNotEmpty() && allSourcesAfter.none { it.isActiveDefault }) {
+                val targetActiveId = preferredActiveSourceId ?: allSourcesAfter.first().id
+                dao.setActiveSourceProfile(targetActiveId)
             }
         }
 
@@ -593,17 +640,69 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                 val o = tgtArr.getJSONObject(i)
                 val rawId = o.optString("id", "").trim().take(80)
                 if (rawId.isBlank()) continue
-                val isProtectedBuiltIn = rawId in builtInIds
-                val safeBrand = runCatching { CameraBrandSystem.valueOf(o.optString("brandSystem")) }
-                    .getOrDefault(CameraBrandSystem.CUSTOM_USER).name
-                val safeTexture = runCatching { SensorTextureType.valueOf(o.optString("microTextureType")) }
-                    .getOrDefault(SensorTextureType.LEICA_FINE_CMOS).name
+
+                val factoryBuiltIn = builtInMap[rawId]
+                val incomingRefCount = o.optInt("referenceSampleCount", 1).coerceIn(1, 100_000)
+
+                if (factoryBuiltIn != null) {
+                    // Protect all 15 built-in presets: ignore non-enriched overwrites completely, and if
+                    // genuinely enriched with extra reference samples, lock canonical identity & topology!
+                    if (incomingRefCount <= factoryBuiltIn.referenceSampleCount) {
+                        continue
+                    }
+                    val lockedMono = factoryBuiltIn.isMonochrome
+                    dao.upsertTargetProfile(
+                        factoryBuiltIn.copy(
+                            oklabMeanL = clampVaultFloat(o.optDouble("oklabMeanL", factoryBuiltIn.oklabMeanL.toDouble()), factoryBuiltIn.oklabMeanL, 0.15f, 0.85f),
+                            oklabStdL = clampVaultFloat(o.optDouble("oklabStdL", factoryBuiltIn.oklabStdL.toDouble()), factoryBuiltIn.oklabStdL, 0.08f, 0.42f),
+                            oklabMeanA = if (lockedMono) 0f else clampVaultFloat(o.optDouble("oklabMeanA", factoryBuiltIn.oklabMeanA.toDouble()), factoryBuiltIn.oklabMeanA, -0.15f, 0.15f),
+                            oklabStdA = if (lockedMono) 0f else clampVaultFloat(o.optDouble("oklabStdA", factoryBuiltIn.oklabStdA.toDouble()), factoryBuiltIn.oklabStdA, 0.0f, 0.15f),
+                            oklabMeanB = if (lockedMono) 0f else clampVaultFloat(o.optDouble("oklabMeanB", factoryBuiltIn.oklabMeanB.toDouble()), factoryBuiltIn.oklabMeanB, -0.15f, 0.15f),
+                            oklabStdB = if (lockedMono) 0f else clampVaultFloat(o.optDouble("oklabStdB", factoryBuiltIn.oklabStdB.toDouble()), factoryBuiltIn.oklabStdB, 0.0f, 0.15f),
+                            shadowToe = clampVaultFloat(o.optDouble("shadowToe", factoryBuiltIn.shadowToe.toDouble()), factoryBuiltIn.shadowToe, 0.0f, 0.65f),
+                            midtoneGamma = clampVaultFloat(o.optDouble("midtoneGamma", factoryBuiltIn.midtoneGamma.toDouble()), factoryBuiltIn.midtoneGamma, 0.70f, 1.35f),
+                            highlightShoulder = clampVaultFloat(o.optDouble("highlightShoulder", factoryBuiltIn.highlightShoulder.toDouble()), factoryBuiltIn.highlightShoulder, 0.10f, 0.95f),
+                            blackFloorLift = clampVaultFloat(o.optDouble("blackFloorLift", factoryBuiltIn.blackFloorLift.toDouble()), factoryBuiltIn.blackFloorLift, 0.0f, 0.08f),
+                            splitShadowTintA = if (lockedMono) 0f else clampVaultFloat(o.optDouble("splitShadowTintA", factoryBuiltIn.splitShadowTintA.toDouble()), factoryBuiltIn.splitShadowTintA, -0.05f, 0.05f),
+                            splitShadowTintB = if (lockedMono) 0f else clampVaultFloat(o.optDouble("splitShadowTintB", factoryBuiltIn.splitShadowTintB.toDouble()), factoryBuiltIn.splitShadowTintB, -0.05f, 0.05f),
+                            splitHighlightTintA = if (lockedMono) 0f else clampVaultFloat(o.optDouble("splitHighlightTintA", factoryBuiltIn.splitHighlightTintA.toDouble()), factoryBuiltIn.splitHighlightTintA, -0.05f, 0.05f),
+                            splitHighlightTintB = if (lockedMono) 0f else clampVaultFloat(o.optDouble("splitHighlightTintB", factoryBuiltIn.splitHighlightTintB.toDouble()), factoryBuiltIn.splitHighlightTintB, -0.05f, 0.05f),
+                            shadowHslJson = CuratedCameraProfiles.encodeBandHsl(
+                                CuratedCameraProfiles.decodeBandHsl(o.optString("shadowHslJson", factoryBuiltIn.shadowHslJson))
+                            ),
+                            midtoneHslJson = CuratedCameraProfiles.encodeBandHsl(
+                                CuratedCameraProfiles.decodeBandHsl(o.optString("midtoneHslJson", factoryBuiltIn.midtoneHslJson))
+                            ),
+                            highlightHslJson = CuratedCameraProfiles.encodeBandHsl(
+                                CuratedCameraProfiles.decodeBandHsl(o.optString("highlightHslJson", factoryBuiltIn.highlightHslJson))
+                            ),
+                            midFreqPopBoost = clampVaultFloat(o.optDouble("midFreqPopBoost", factoryBuiltIn.midFreqPopBoost.toDouble()), factoryBuiltIn.midFreqPopBoost, 0.0f, 1.0f),
+                            referenceSampleCount = incomingRefCount,
+                            aiOpticalNotes = o.optString("aiOpticalNotes", factoryBuiltIn.aiOpticalNotes).take(400),
+                            regularizationLambda = clampVaultFloat(
+                                o.optDouble("regularizationLambda", factoryBuiltIn.regularizationLambda.toDouble()),
+                                factoryBuiltIn.regularizationLambda,
+                                0.30f,
+                                0.45f
+                            ),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    restoredItems++
+                    continue
+                }
+
+                val parsedBrand = CameraBrandSystem.fromVaultOrFallback(o.optString("brandSystem"))
+                val parsedTexture = SensorTextureType.fromVaultOrBrandFallback(
+                    raw = o.optString("microTextureType"),
+                    brand = parsedBrand
+                )
 
                 dao.upsertTargetProfile(
                     TargetCameraDnaEntity(
                         id = rawId,
                         name = o.optString("name", "Resep Optik").trim().take(80).ifBlank { "Resep Optik" },
-                        brandSystem = safeBrand,
+                        brandSystem = parsedBrand.name,
                         subtitle = o.optString("subtitle", "Dipulihkan dari .gclab").take(140),
                         description = o.optString("description", "").take(500),
                         oklabMeanL = clampVaultFloat(o.optDouble("oklabMeanL", 0.5), 0.5f, 0.15f, 0.85f),
@@ -633,17 +732,17 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                         hfEdgeSoftening = clampVaultFloat(o.optDouble("hfEdgeSoftening", 0.70), 0.70f, 0.0f, 1.0f),
                         preCurveCos4Vignette = clampVaultFloat(o.optDouble("preCurveCos4Vignette", 0.34), 0.34f, 0.0f, 0.85f),
                         redHalationStrength = clampVaultFloat(o.optDouble("redHalationStrength", 0.28), 0.28f, 0.0f, 1.0f),
-                        microTextureType = safeTexture,
+                        microTextureType = parsedTexture.name,
                         defaultGrain = clampVaultFloat(o.optDouble("defaultGrain", 0.32), 0.32f, 0.0f, 1.0f),
                         skinProtectionDefault = clampVaultFloat(o.optDouble("skinProtectionDefault", 0.88), 0.88f, 0.0f, 1.0f),
                         isMonochrome = o.optBoolean("isMonochrome", false),
-                        referenceSampleCount = o.optInt("referenceSampleCount", 1).coerceIn(1, 100_000),
-                        isBuiltIn = isProtectedBuiltIn,
-                        isCustomRecipe = !isProtectedBuiltIn && o.optBoolean("isCustomRecipe", true),
+                        referenceSampleCount = incomingRefCount,
+                        isBuiltIn = false,
+                        isCustomRecipe = o.optBoolean("isCustomRecipe", true),
                         savedSliderIntensity = clampVaultFloat(o.optDouble("savedSliderIntensity", 1.0), 1.0f, 0.20f, 1.35f),
                         savedSliderWarmth = clampVaultFloat(o.optDouble("savedSliderWarmth", 0.0), 0.0f, -0.50f, 0.50f),
                         aiOpticalNotes = o.optString("aiOpticalNotes", "").take(400),
-                        sortOrder = if (isProtectedBuiltIn) o.optInt("sortOrder", 10).coerceIn(1, 40) else o.optInt("sortOrder", 90).coerceIn(45, 200),
+                        sortOrder = o.optInt("sortOrder", 90).coerceIn(45, 200),
                         regularizationLambda = clampVaultFloat(
                             o.optDouble("regularizationLambda", DEFAULT_REGULARIZATION_LAMBDA.toDouble()),
                             DEFAULT_REGULARIZATION_LAMBDA,

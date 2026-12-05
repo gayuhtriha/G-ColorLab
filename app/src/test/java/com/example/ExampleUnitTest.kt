@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.ai.AiModelEndpointConfig
+import com.example.ai.EndpointSourceTier
 import com.example.data.CuratedCameraProfiles
 import com.example.data.ExifAndVaultManager
 import com.example.data.GColorLabRepository
@@ -21,8 +23,10 @@ import com.example.model.LightingBucket
 import com.example.model.SPECTRAL_BAND_COUNT
 import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
+import com.google.firebase.ai.type.ThinkingLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -645,5 +649,196 @@ class ExampleUnitTest {
         assertEquals(30f * 1.35f, summary.cumulativeNewWeight, 1e-3f)
         assertTrue(summary.telemetryPromptText.contains("TotalBatchSamples=30"))
         assertTrue(summary.telemetryPromptText.contains("RepresentativeMedoids=6"))
+    }
+
+    @Test
+    fun `third party software signatureKey deduplicates versions and vault enums resolve all brands and textures`() {
+        // 1. Cross-version 3rd-party camera apps must deduplicate to a single *_3p_<base> signatureKey
+        val (oc152, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "OpenCamera 1.52.1"
+        )
+        val (oc153, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "OpenCamera v1.53.0 (Code 94)"
+        )
+        assertEquals("xiaomi_24069pc21g_3p_opencamera", oc152)
+        assertEquals(oc152, oc153)
+
+        val (ps82, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "ProShot v8.2"
+        )
+        val (ps815, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "ProShot 8.15.4 build 402"
+        )
+        assertEquals("xiaomi_24069pc21g_3p_proshot", ps82)
+        assertEquals(ps82, ps815)
+
+        // Single-digit product branding ("Camera FV-5") stays intact while stripping version
+        val (fv5a, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Samsung",
+            model = "SM-S928B",
+            software = "Camera FV-5 5.2.8"
+        )
+        val (fv5b, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Samsung",
+            model = "SM-S928B",
+            software = "Camera FV-5 v5.3.1"
+        )
+        assertEquals("samsung_sm_s928b_3p_camera_fv_5", fv5a)
+        assertEquals(fv5a, fv5b)
+        assertEquals(fv5a, ExifAndVaultManager.normalizeImportedSignatureKey(fv5a))
+
+        // Legacy *_sw_<app_ver> keys from older vaults normalize seamlessly to *_3p_<app_base>
+        assertEquals(
+            "xiaomi_24069pc21g_3p_opencamera",
+            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_24069pc21g_sw_opencamera_1_52_1")
+        )
+        assertEquals(
+            "xiaomi_24069pc21g_3p_proshot",
+            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_24069pc21g_3p_proshot_v8_2")
+        )
+
+        // 2. Stock OS firmware build IDs in EXIF Software must map cleanly to *_stock across OTA updates
+        val (stockHyperOs, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "OS1.0.9.0.UNPMIXM"
+        )
+        val (stockAosp, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "UKQ1.240116.001"
+        )
+        val (stockOneUi, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Samsung",
+            model = "SM-S928B",
+            software = "S928BXXU1AXCA"
+        )
+        assertEquals("xiaomi_24069pc21g_stock", stockHyperOs)
+        assertEquals(stockHyperOs, stockAosp)
+        assertEquals("samsung_sm_s928b_stock", stockOneUi)
+
+        // Internal Locked-ISP Camera always resolves to canonical key
+        val (internalKey, _) = ExifAndVaultManager.buildSourceSignatureKey(
+            make = "Xiaomi",
+            model = "24069PC21G",
+            software = "G-ColorLab Locked-ISP v1"
+        )
+        assertEquals(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, internalKey)
+
+        // 3. Complete .gclab enum deserialization coverage for all CameraBrandSystem & SensorTextureType values
+        val expectedBrands = listOf(
+            CameraBrandSystem.LEICA,
+            CameraBrandSystem.RICOH_GR,
+            CameraBrandSystem.FUJIFILM,
+            CameraBrandSystem.HASSELBLAD,
+            CameraBrandSystem.KODAK,
+            CameraBrandSystem.ILFORD,
+            CameraBrandSystem.CUSTOM_USER
+        )
+        for (brand in expectedBrands) {
+            assertEquals(brand, CameraBrandSystem.fromVaultOrFallback(brand.name))
+            assertEquals(brand, CameraBrandSystem.fromVaultOrFallback("  ${brand.name.lowercase()}  "))
+        }
+        assertEquals(CameraBrandSystem.CUSTOM_USER, CameraBrandSystem.fromVaultOrFallback("UNKNOWN_BRAND_X"))
+
+        val expectedTextures = listOf(
+            SensorTextureType.LEICA_FINE_CMOS,
+            SensorTextureType.FUJI_XTRANS_6X6,
+            SensorTextureType.RICOH_SLIDE_GRIT,
+            SensorTextureType.HASSELBLAD_PURE_16BIT,
+            SensorTextureType.KODAK_PORTRA_TGRAIN,
+            SensorTextureType.KODAK_GOLD_HALIDE,
+            SensorTextureType.ILFORD_HP5_CUBIC_400
+        )
+        for (tex in expectedTextures) {
+            assertEquals(tex, SensorTextureType.fromVaultOrBrandFallback(tex.name, CameraBrandSystem.CUSTOM_USER))
+            assertEquals(tex, SensorTextureType.fromVaultOrBrandFallback(tex.name.lowercase(), CameraBrandSystem.LEICA))
+        }
+        assertEquals(
+            SensorTextureType.KODAK_PORTRA_TGRAIN,
+            SensorTextureType.fromVaultOrBrandFallback("INVALID_TEX", CameraBrandSystem.KODAK)
+        )
+        assertEquals(
+            SensorTextureType.ILFORD_HP5_CUBIC_400,
+            SensorTextureType.fromVaultOrBrandFallback(null, CameraBrandSystem.ILFORD)
+        )
+    }
+
+    @Test
+    fun `dynamic ai model endpoint resolver enforces priority order and strict sanitization`() {
+        // 1. Sanitization whitelist [a-zA-Z0-9._-] & length 3..64
+        assertEquals("gemini-4-hydrogen", AiModelEndpointConfig.sanitizeModelName("gemini-4-hydrogen"))
+        assertEquals("gemini-5.0-pro_v2", AiModelEndpointConfig.sanitizeModelName("  models/gemini-5.0-pro_v2  "))
+        assertNull(AiModelEndpointConfig.sanitizeModelName(null))
+        assertNull(AiModelEndpointConfig.sanitizeModelName("  "))
+        assertNull(AiModelEndpointConfig.sanitizeModelName("ab")) // < 3 chars
+        assertNull(AiModelEndpointConfig.sanitizeModelName("a".repeat(65))) // > 64 chars
+        assertNull(AiModelEndpointConfig.sanitizeModelName("gemini 4 hydrogen")) // whitespace
+        assertNull(AiModelEndpointConfig.sanitizeModelName("gemini-4;drop_table")) // illegal semicolon
+        assertNull(AiModelEndpointConfig.sanitizeModelName("../gemini-4")) // path traversal slash
+
+        // 2. Layer (c): Built-in defaults when neither user override nor Remote Config is set
+        val defaultState = AiModelEndpointConfig.resolveEndpoints(
+            userPrimary = null,
+            userFallback = "",
+            userImage = "   ",
+            remoteValues = emptyMap()
+        )
+        assertEquals("gemini-4-hydrogen", defaultState.effectivePrimaryModel)
+        assertEquals("gemini-3.5-flash-lite", defaultState.effectiveFallbackModel)
+        assertEquals("gemini-nano-banana-2.1", defaultState.effectiveImageModel)
+        assertEquals(EndpointSourceTier.BUILT_IN_DEFAULT, defaultState.primarySource)
+        assertEquals(EndpointSourceTier.BUILT_IN_DEFAULT, defaultState.fallbackSource)
+        assertEquals(EndpointSourceTier.BUILT_IN_DEFAULT, defaultState.imageSource)
+
+        // 3. Layer (b): Firebase Remote Config overrides built-in defaults (invalid RC value falls back to default)
+        val remoteState = AiModelEndpointConfig.resolveEndpoints(
+            userPrimary = null,
+            userFallback = null,
+            userImage = null,
+            remoteValues = mapOf(
+                AiModelEndpointConfig.RC_KEY_PRIMARY_MODEL to "gemini-5-hydrogen",
+                AiModelEndpointConfig.RC_KEY_FALLBACK_MODEL to "invalid model with spaces!!",
+                AiModelEndpointConfig.RC_KEY_IMAGE_MODEL to "gemini-4-pro-image"
+            )
+        )
+        assertEquals("gemini-5-hydrogen", remoteState.effectivePrimaryModel)
+        assertEquals(EndpointSourceTier.REMOTE_CONFIG, remoteState.primarySource)
+        assertEquals("gemini-3.5-flash-lite", remoteState.effectiveFallbackModel)
+        assertEquals(EndpointSourceTier.BUILT_IN_DEFAULT, remoteState.fallbackSource)
+        assertEquals("gemini-4-pro-image", remoteState.effectiveImageModel)
+        assertEquals(EndpointSourceTier.REMOTE_CONFIG, remoteState.imageSource)
+
+        // 4. Layer (a): Local user override takes top priority over both Remote Config and Built-in Default
+        val userOverrideState = AiModelEndpointConfig.resolveEndpoints(
+            userPrimary = "gemini-6-ultra",
+            userFallback = "  ",
+            userImage = "models/gemini-nano-banana-3.0",
+            remoteValues = mapOf(
+                AiModelEndpointConfig.RC_KEY_PRIMARY_MODEL to "gemini-5-hydrogen",
+                AiModelEndpointConfig.RC_KEY_FALLBACK_MODEL to "gemini-4.5-flash-lite",
+                AiModelEndpointConfig.RC_KEY_IMAGE_MODEL to "gemini-4-pro-image"
+            )
+        )
+        assertEquals("gemini-6-ultra", userOverrideState.effectivePrimaryModel)
+        assertEquals(EndpointSourceTier.USER_OVERRIDE, userOverrideState.primarySource)
+        assertEquals("gemini-4.5-flash-lite", userOverrideState.effectiveFallbackModel)
+        assertEquals(EndpointSourceTier.REMOTE_CONFIG, userOverrideState.fallbackSource)
+        assertEquals("gemini-nano-banana-3.0", userOverrideState.effectiveImageModel)
+        assertEquals(EndpointSourceTier.USER_OVERRIDE, userOverrideState.imageSource)
+        assertTrue(userOverrideState.hasAnyUserOverride)
+
+        // 5. ThinkingLevel compatibility guard
+        assertEquals(ThinkingLevel.LOW, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-4-hydrogen"))
+        assertEquals(ThinkingLevel.MINIMAL, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-3.5-flash-lite"))
+        assertEquals(ThinkingLevel.LOW, AiModelEndpointConfig.resolveSafeThinkingLevel("gemini-5-pro"))
     }
 }

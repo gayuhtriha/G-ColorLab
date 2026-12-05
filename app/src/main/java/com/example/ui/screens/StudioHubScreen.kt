@@ -26,15 +26,20 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -42,11 +47,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +75,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.ai.AiEndpointConfigState
+import com.example.ai.AiModelEndpointConfig
 import com.example.data.PersonalTasteEntity
 import com.example.data.SavedEditEntity
 import com.example.data.SourceSensorDnaEntity
@@ -84,12 +94,17 @@ fun StudioHubScreen(
     personalTaste: PersonalTasteEntity?,
     savedEdits: List<SavedEditEntity>,
     vaultMessage: String?,
+    aiEndpointConfig: AiEndpointConfigState = AiEndpointConfigState(),
     onDismissVaultMessage: () -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onImportPhotosToEditor: (List<Uri>) -> Unit,
     onSelectTargetAndOpenEditor: (TargetCameraDnaEntity) -> Unit,
     onExportVault: (Uri) -> Unit,
-    onImportVault: (Uri) -> Unit
+    onImportVault: (Uri) -> Unit,
+    onSaveAiEndpoints: (String, String, String) -> Result<AiEndpointConfigState> = { _, _, _ ->
+        Result.success(AiEndpointConfigState())
+    },
+    onResetAiEndpoints: () -> Unit = {}
 ) {
     val safeMaxPickItems = remember { MediaPickerLimitHelper.getSafeMaxPickLimit(50) }
     val photoPicker = rememberLauncherForActivityResult(
@@ -98,6 +113,7 @@ fun StudioHubScreen(
         if (uris.isNotEmpty()) onImportPhotosToEditor(uris)
     }
     var hubBrandFilter by rememberSaveable { mutableStateOf("ALL") }
+    var showAiEndpointDialog by rememberSaveable { mutableStateOf(false) }
 
     val exportVaultLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -608,6 +624,233 @@ fun StudioHubScreen(
                     }
                 }
             }
+
+            // 7. Compact Future-Proof AI Model Endpoint Footer Trigger
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (aiEndpointConfig.hasAnyUserOverride) {
+                                "Endpoint AI (Override Lokal Aktif)"
+                            } else {
+                                "Endpoint AI (${aiEndpointConfig.primarySource.badgeLabel})"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (aiEndpointConfig.hasAnyUserOverride) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Text(
+                            text = "${aiEndpointConfig.effectivePrimaryModel} • ${aiEndpointConfig.effectiveFallbackModel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = { showAiEndpointDialog = true },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("hub_ai_endpoint_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = stringResource(R.string.cd_ai_endpoint_settings),
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.ai_endpoint_settings_title),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showAiEndpointDialog) {
+            AiEndpointSettingsDialog(
+                config = aiEndpointConfig,
+                onDismiss = { showAiEndpointDialog = false },
+                onSave = { primary, fallback, image ->
+                    onSaveAiEndpoints(primary, fallback, image)
+                },
+                onResetToDefault = {
+                    onResetAiEndpoints()
+                    showAiEndpointDialog = false
+                }
+            )
         }
     }
+}
+
+@Composable
+private fun AiEndpointSettingsDialog(
+    config: AiEndpointConfigState,
+    onDismiss: () -> Unit,
+    onSave: (String, String, String) -> Result<AiEndpointConfigState>,
+    onResetToDefault: () -> Unit
+) {
+    var primaryModelText by rememberSaveable(config.effectivePrimaryModel) {
+        mutableStateOf(config.effectivePrimaryModel)
+    }
+    var fallbackModelText by rememberSaveable(config.effectiveFallbackModel) {
+        mutableStateOf(config.effectiveFallbackModel)
+    }
+    var imageModelText by rememberSaveable(config.effectiveImageModel) {
+        mutableStateOf(config.effectiveImageModel)
+    }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("ai_endpoint_settings_dialog"),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.ai_endpoint_settings_title),
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.ai_endpoint_action_cancel)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.ai_endpoint_settings_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = primaryModelText,
+                    onValueChange = {
+                        primaryModelText = it
+                        validationError = null
+                    },
+                    label = { Text(stringResource(R.string.ai_endpoint_label_primary)) },
+                    placeholder = { Text(AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL) },
+                    supportingText = {
+                        Text("Sumber aktif: ${config.primarySource.badgeLabel} (Default: ${AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL})")
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_endpoint_primary_input")
+                )
+
+                OutlinedTextField(
+                    value = fallbackModelText,
+                    onValueChange = {
+                        fallbackModelText = it
+                        validationError = null
+                    },
+                    label = { Text(stringResource(R.string.ai_endpoint_label_fallback)) },
+                    placeholder = { Text(AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL) },
+                    supportingText = {
+                        Text("Sumber aktif: ${config.fallbackSource.badgeLabel} (Default: ${AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL})")
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_endpoint_fallback_input")
+                )
+
+                OutlinedTextField(
+                    value = imageModelText,
+                    onValueChange = {
+                        imageModelText = it
+                        validationError = null
+                    },
+                    label = { Text(stringResource(R.string.ai_endpoint_label_image)) },
+                    placeholder = { Text(AiModelEndpointConfig.DEFAULT_IMAGE_MODEL) },
+                    supportingText = {
+                        Text("Sumber aktif: ${config.imageSource.badgeLabel} (Default: ${AiModelEndpointConfig.DEFAULT_IMAGE_MODEL})")
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_endpoint_image_input")
+                )
+
+                if (!validationError.isNullOrBlank()) {
+                    Text(
+                        text = validationError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onResetToDefault,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("ai_endpoint_reset_button")
+            ) {
+                Text(stringResource(R.string.ai_endpoint_action_reset))
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val result = onSave(primaryModelText, fallbackModelText, imageModelText)
+                    result.fold(
+                        onSuccess = { onDismiss() },
+                        onFailure = { err ->
+                            validationError = err.localizedMessage
+                                ?: "Format nama model tidak valid ([a-zA-Z0-9._-], 3–64 karakter)."
+                        }
+                    )
+                },
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("ai_endpoint_save_button")
+            ) {
+                Text(stringResource(R.string.ai_endpoint_action_save))
+            }
+        }
+    )
 }

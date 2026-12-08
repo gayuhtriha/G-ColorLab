@@ -1,10 +1,13 @@
 package com.example.engine
 
+import com.example.data.CuratedCameraProfiles
 import com.example.data.PersonalTasteEntity
 import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
 import com.example.model.EditSliders
 import com.example.model.ExifInspectionResult
+import com.example.model.LutExportMode
+import com.example.model.PipelineSourceType
 import com.example.model.SPECTRAL_BAND_COUNT
 import java.io.BufferedWriter
 import java.io.OutputStream
@@ -20,21 +23,66 @@ import kotlin.math.sqrt
 
 /**
  * Standard Iridas / Adobe / DaVinci Resolve `.cube` 3D LUT Exporter (`33x33x33` = `35,937` entries).
- * Evaluates the exact point-wise colorimetric transfer function of [SixStageOpticalEngine]
- * (Stage 1 WB Neutralization + Stage 4 Oklab 12-Band Spectral Cross-Talk + Stage 5 3D Skin Ellipsoid Gate,
- * HDR De-Flatten, Shadow Toe, Midtone Gamma, Soft-Knee Highlight Shoulder, Black-Floor Lift & Split Toning)
- * in canonical `.cube` loop order: **Blue outer -> Green middle -> Red inner**.
+ * Supports two clean modes:
+ * - [LutExportMode.PURE_TARGET_D65] (default): Pure neutral D65 white-point camera/film transfer function
+ *   with zero smartphone-specific sensor or sub-lens bias baked in (universal for DaVinci/Premiere/Lightroom).
+ * - [LutExportMode.COUPLED_SOURCE_DNA]: Includes global active SourceSensorDna neutralization (with transient
+ *   per-lens/lighting offsets zeroed) for matching video clips shot on the user's primary device.
  */
 object CubeLutExporter {
 
     const val DEFAULT_LUT_GRID_SIZE = 33
 
-    fun buildSafeLutFileName(profileName: String): String {
+    fun buildSafeLutFileName(
+        profileName: String,
+        lutMode: LutExportMode = LutExportMode.PURE_TARGET_D65
+    ): String {
         val slug = profileName.trim()
             .replace(Regex("[^A-Za-z0-9]+"), "_")
             .trim('_')
             .ifBlank { "Optical_Profile" }
-        return "GColorLab_${slug}_33x33x33.cube"
+        val suffix = if (lutMode == LutExportMode.COUPLED_SOURCE_DNA) "_CoupledDNA" else ""
+        return "GColorLab_${slug}${suffix}_33x33x33.cube"
+    }
+
+    fun createPureNeutralD65ReferenceSource(): SourceSensorDnaEntity {
+        val neutralChroma = FloatArray(SPECTRAL_BAND_COUNT) { 1.0f }.joinToString(",") { "1.0000" }
+        val neutralHue = FloatArray(SPECTRAL_BAND_COUNT) { 0.0f }.joinToString(",") { "0.0000" }
+        val neutralLenses = """{"ULTRA_WIDE":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"MAIN_WIDE":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"INSENSOR_CROP_2X":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"OPTICAL_TELEPHOTO":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0}}"""
+        return SourceSensorDnaEntity(
+            id = 0L,
+            profileName = "D65 Neutral Reference",
+            pipelineType = PipelineSourceType.INTERNAL_LOCKED_CAMERA.name,
+            exifSignatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
+            sampleCount = 0,
+            maturityScore = 100,
+            wbTempBias = 0f,
+            wbTintBias = 0f,
+            hdrShadowLiftBias = 0f,
+            hdrHighlightCompBias = 0f,
+            digitalOversharpenIndex = 0f,
+            denoisingPlasticityIndex = 0f,
+            chromaBiasCsv = neutralChroma,
+            hueBiasCsv = neutralHue,
+            lensOffsetsJson = neutralLenses,
+            lightingBucketsJson = CuratedCameraProfiles.defaultLightingBucketsJson(),
+            skinHueCenterDeg = OklabAndStatsAnalyzer.DEFAULT_SKIN_HUE_DEG,
+            skinChromaScale = 1.0f,
+            aiDistilledSummary = "Referensi standar putih netral D65.",
+            isActiveDefault = false,
+            haloOvershootIndex = 0f,
+            microVarianceDeficit = 0f,
+            skinBiasDeltaL = 0f,
+            skinBiasDeltaChroma = 0f
+        )
+    }
+
+    private fun sanitizeSourceForCoupledLut(sourceDna: SourceSensorDnaEntity): SourceSensorDnaEntity {
+        val neutralLenses = """{"ULTRA_WIDE":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"MAIN_WIDE":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"INSENSOR_CROP_2X":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0},"OPTICAL_TELEPHOTO":{"wbTemp":0.0,"wbTint":0.0,"chromaScale":1.0,"count":0}}"""
+        return sourceDna.copy(
+            lensOffsetsJson = neutralLenses,
+            lightingBucketsJson = CuratedCameraProfiles.defaultLightingBucketsJson()
+        )
     }
 
     fun generateCubeLutContent(
@@ -43,7 +91,8 @@ object CubeLutExporter {
         sliders: EditSliders,
         exifInfo: ExifInspectionResult? = null,
         personalTaste: PersonalTasteEntity? = null,
-        gridSize: Int = DEFAULT_LUT_GRID_SIZE
+        gridSize: Int = DEFAULT_LUT_GRID_SIZE,
+        lutMode: LutExportMode = LutExportMode.PURE_TARGET_D65
     ): String {
         val safeGrid = gridSize.coerceIn(2, 65)
         val approxCapacity = safeGrid * safeGrid * safeGrid * 28 + 256
@@ -55,7 +104,8 @@ object CubeLutExporter {
             sliders = sliders,
             exifInfo = exifInfo,
             personalTaste = personalTaste,
-            gridSize = safeGrid
+            gridSize = safeGrid,
+            lutMode = lutMode
         )
         return sw.toString()
     }
@@ -67,7 +117,8 @@ object CubeLutExporter {
         sliders: EditSliders,
         exifInfo: ExifInspectionResult? = null,
         personalTaste: PersonalTasteEntity? = null,
-        gridSize: Int = DEFAULT_LUT_GRID_SIZE
+        gridSize: Int = DEFAULT_LUT_GRID_SIZE,
+        lutMode: LutExportMode = LutExportMode.PURE_TARGET_D65
     ) {
         BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8), 64 * 1024).use { bw ->
             writeCubeLut(
@@ -77,12 +128,14 @@ object CubeLutExporter {
                 sliders = sliders,
                 exifInfo = exifInfo,
                 personalTaste = personalTaste,
-                gridSize = gridSize.coerceIn(2, 65)
+                gridSize = gridSize.coerceIn(2, 65),
+                lutMode = lutMode
             )
             bw.flush()
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun writeCubeLut(
         writer: Writer,
         sourceDna: SourceSensorDnaEntity,
@@ -90,14 +143,18 @@ object CubeLutExporter {
         sliders: EditSliders,
         exifInfo: ExifInspectionResult?,
         personalTaste: PersonalTasteEntity?,
-        gridSize: Int
+        gridSize: Int,
+        lutMode: LutExportMode
     ) {
         val taste = if (sliders.applySignatureTaste && personalTaste != null) personalTaste else null
-        // Pure neutral D65 white-point reference: ignore transient per-photo EXIF lighting/sub-lens cast
+        val effectiveSource = when (lutMode) {
+            LutExportMode.PURE_TARGET_D65 -> createPureNeutralD65ReferenceSource()
+            LutExportMode.COUPLED_SOURCE_DNA -> sanitizeSourceForCoupledLut(sourceDna)
+        }
         val params = SixStageOpticalEngine.resolveOpticalParams(
             width = 4000,
             height = 2667,
-            sourceDna = sourceDna,
+            sourceDna = effectiveSource,
             targetDna = targetDna,
             sliders = sliders,
             exifInfo = null,
@@ -106,13 +163,14 @@ object CubeLutExporter {
             preferGpu = false
         )
 
-        val cleanTitle = "G-ColorLab - ${targetDna.name}"
+        val modeTag = if (lutMode == LutExportMode.COUPLED_SOURCE_DNA) "Coupled DNA" else "Pure D65"
+        val cleanTitle = "G-ColorLab - ${targetDna.name} ($modeTag)"
             .replace("\"", "'")
             .replace(Regex("[\\r\\n]+"), " ")
             .trim()
             .take(96)
 
-        writer.write("# Generated by G-ColorLab 6-Stage Optical Physics Engine\n")
+        writer.write("# Generated by G-ColorLab 6-Stage Optical Physics Engine ($modeTag)\n")
         writer.write("# Color Space: sRGB [0.0..1.0] | Oklab 12-Band Cross-Talk + 3D Skin Ellipsoid\n")
         writer.write("TITLE \"$cleanTitle\"\n")
         writer.write("LUT_3D_SIZE $gridSize\n")
@@ -125,7 +183,6 @@ object CubeLutExporter {
         val bandWBuf = FloatArray(SPECTRAL_BAND_COUNT)
         val srgbOut = FloatArray(3)
 
-        // Canonical .cube specification order: Blue outer -> Green middle -> Red inner (Red varies fastest)
         for (bIdx in 0 until gridSize) {
             val inB = bIdx.toFloat() / maxIdx
             for (gIdx in 0 until gridSize) {
@@ -156,10 +213,6 @@ object CubeLutExporter {
         }
     }
 
-    /**
-     * Exact continuous floating-point Stage 1 + Stage 4 + Stage 5 transfer function
-     * matching [SixStageOpticalEngine.processArgbPixelsCpu] with zero 8-bit quantization steps.
-     */
     fun evaluatePointColorTransform(
         srgbR: Float,
         srgbG: Float,

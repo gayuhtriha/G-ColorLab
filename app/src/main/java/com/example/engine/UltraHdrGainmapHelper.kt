@@ -129,8 +129,9 @@ object UltraHdrGainmapHelper {
     }
 
     @Keep
-    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     private object Api34Impl {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         fun hasGainmap(bitmap: Bitmap): Boolean {
             return try {
                 bitmap.hasGainmap() && bitmap.gainmap != null
@@ -139,6 +140,8 @@ object UltraHdrGainmapHelper {
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         private fun cloneGainmapWithContents(srcGm: Gainmap, contents: Bitmap): Gainmap {
             return Gainmap(contents).apply {
                 val rMin = srcGm.ratioMin
@@ -156,6 +159,8 @@ object UltraHdrGainmapHelper {
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         fun copyTransformedGainmap(source: Bitmap, transformed: Bitmap, matrix: Matrix) {
             try {
                 if (!source.hasGainmap()) return
@@ -168,6 +173,8 @@ object UltraHdrGainmapHelper {
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         fun copyCroppedGainmap(
             source: Bitmap,
             cropped: Bitmap,
@@ -204,6 +211,8 @@ object UltraHdrGainmapHelper {
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
         fun extractTileHalation(
             fullBitmap: Bitmap,
             baseLumTile: FloatArray,
@@ -246,7 +255,6 @@ object UltraHdrGainmapHelper {
                         val gx = (((padX0 + tx).coerceIn(0, fullW - 1).toLong() * gmW) / fullW)
                             .toInt().coerceIn(0, gmW - 1)
                         val c = gmBmp.getPixel(gx, gy)
-                        // Single-channel (ALPHA_8 / grayscale) or RGB gainmap normalized [0..1]
                         val rawNorm = if (gmBmp.config == Bitmap.Config.ALPHA_8) {
                             Color.alpha(c) / 255f
                         } else {
@@ -258,7 +266,6 @@ object UltraHdrGainmapHelper {
                         val sdrY = baseLumTile[rowOff + tx]
                         val hdrLum = (sdrY + avgEpsSdr) * gain - avgEpsHdr
 
-                        // True specular light sources have linear HDR luminance strictly > 1.05
                         outMask[rowOff + tx] = if (hdrLum > 1.05f) {
                             val normSpec = (hdrLum - 1.05f) / max(0.45f, min(3.5f, maxHdrPeak - 1.05f))
                             normSpec.coerceIn(0f, 1.8f).pow(1.25f)

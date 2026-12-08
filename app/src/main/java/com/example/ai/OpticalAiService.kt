@@ -1,6 +1,7 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
 import com.example.data.SourceSensorDnaEntity
@@ -42,6 +43,8 @@ private const val TAG = "OpticalAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_GEN_TIMEOUT_MS = 60_000L
+private const val PUBLIC_REST_JSON_SAFETY_MODEL = "gemini-2.5-flash"
+private const val PUBLIC_REST_IMAGE_SAFETY_MODEL = "gemini-2.0-flash-preview-image-generation"
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -67,8 +70,8 @@ data class DistilledSourceAiResult(
     val microVarianceDeficit: Float,
     val skinBiasDeltaL: Float,
     val skinBiasDeltaChroma: Float,
-    val bandExcessSaturation: FloatArray, // 12 floats (0°, 30°, ..., 330°)
-    val bandHueSkewDeg: FloatArray,       // 12 floats (0°, 30°, ..., 330°)
+    val bandExcessSaturation: FloatArray,
+    val bandHueSkewDeg: FloatArray,
     val summaryIndonesian: String
 )
 
@@ -92,7 +95,8 @@ data class SceneAutoAdaptAiResult(
 )
 
 class OpticalAiService(
-    private val endpointProvider: () -> AiEndpointConfigState = { AiEndpointConfigState() }
+    private val endpointProvider: () -> AiEndpointConfigState = { AiEndpointConfigState() },
+    private val restBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
 ) {
 
     private val sourceDnaSchema = Schema.obj(
@@ -162,6 +166,56 @@ class OpticalAiService(
         )
     )
 
+    private fun buildRestResponseSchemaJson(schemaKey: String): JSONObject {
+        fun numProp() = JSONObject().put("type", "NUMBER")
+        fun strProp() = JSONObject().put("type", "STRING")
+        fun numArrProp() = JSONObject().put("type", "ARRAY").put("items", numProp())
+
+        val props = JSONObject()
+        when (schemaKey) {
+            "source" -> {
+                props.put("wbTempBiasDelta", numProp())
+                props.put("wbTintBiasDelta", numProp())
+                props.put("hdrShadowBias", numProp())
+                props.put("oversharpenSeverity", numProp())
+                props.put("denoisingSeverity", numProp())
+                props.put("haloOvershootSeverity", numProp())
+                props.put("microVarianceDeficit", numProp())
+                props.put("skinBiasDeltaL", numProp())
+                props.put("skinBiasDeltaChroma", numProp())
+                props.put("bandExcessSat", numArrProp())
+                props.put("bandHueSkewDeg", numArrProp())
+                props.put("summaryIndonesian", strProp())
+            }
+            "target" -> {
+                props.put("shadowToe", numProp())
+                props.put("midtoneGamma", numProp())
+                props.put("highlightShoulder", numProp())
+                props.put("midFreqPop", numProp())
+                props.put("lensVignette", numProp())
+                props.put("halation", numProp())
+                props.put("grain", numProp())
+                props.put("midHueShifts", numArrProp())
+                props.put("midSatScales", numArrProp())
+                props.put("shdHueShifts", numArrProp())
+                props.put("opticalNotesIndonesian", strProp())
+            }
+            else -> {
+                props.put("intensity", numProp())
+                props.put("opticalPop", numProp())
+                props.put("skinToneLock", numProp())
+                props.put("grain", numProp())
+                props.put("halation", numProp())
+                props.put("warmthBias", numProp())
+                props.put("lensFalloff", numProp())
+                props.put("sceneReasoningIndonesian", strProp())
+            }
+        }
+        return JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", props)
+    }
+
     private fun jsonModelConfig(schema: Schema, level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = schema
@@ -171,8 +225,6 @@ class OpticalAiService(
         }
     }
 
-    // Keyed lazy cache: never touches Firebase.ai at construction time, and switches immediately
-    // whenever the user overrides an endpoint in UI or Remote Config activates a newer model ID.
     private val modelCache = java.util.concurrent.ConcurrentHashMap<String, GenerativeModel>()
 
     private fun resolveJsonModelPair(
@@ -250,10 +302,10 @@ class OpticalAiService(
     }
 
     /**
-     * Executes structured JSON generation via `Firebase.ai` first (primary -> fallback), and ONLY if
-     * `Firebase.ai` fails (e.g., App Check 403 on sideloaded standalone APK outside Play Store) AND
-     * the user explicitly configured a Custom Gemini API Key in private SharedPreferences, falls back
-     * to direct HTTPS Gemini REST (`x-goog-api-key` header). Fails fast when offline or when no custom key is set.
+     * Executes structured JSON generation via `Firebase.ai` first (primary -> fallback), and whenever
+     * `Firebase.ai` is uninitialized (standalone GitHub APK without `google-services.json`) or fails
+     * (e.g., App Check 403), transparently falls back to direct HTTPS Gemini REST (`x-goog-api-key`)
+     * whenever the user configured a Custom Gemini API Key.
      */
     private suspend fun runJsonWithOptionalCustomKeyFallback(
         schemaKey: String,
@@ -261,13 +313,13 @@ class OpticalAiService(
         bitmaps: List<Bitmap>,
         promptText: String
     ): String {
-        val prompt = content {
-            bitmaps.forEach { image(it) }
-            text(promptText)
-        }
-        val (primaryModel, fallbackModel) = resolveJsonModelPair(schemaKey, schema)
-        try {
-            return runWithFallback(primaryModel, fallbackModel) { model ->
+        return try {
+            val prompt = content {
+                bitmaps.forEach { image(it) }
+                text(promptText)
+            }
+            val (primaryModel, fallbackModel) = resolveJsonModelPair(schemaKey, schema)
+            runWithFallback(primaryModel, fallbackModel) { model ->
                 val buf = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     buf.append(chunk.text.orEmpty())
@@ -280,25 +332,34 @@ class OpticalAiService(
             val cfg = endpointProvider()
             val customKey = AiModelEndpointConfig.sanitizeApiKey(cfg.userCustomApiKey)
                 ?: throw firebaseErr
-            Log.w(TAG, "Firebase.ai failed (${firebaseErr.message}); attempting user Custom API Key fallback")
+            Log.w(TAG, "Firebase.ai unavailable (${firebaseErr.message}); executing Custom API Key REST fallback")
             val primaryId = AiModelEndpointConfig.sanitizeModelName(cfg.effectivePrimaryModel)
                 ?: AiModelEndpointConfig.DEFAULT_PRIMARY_MODEL
             val fallbackId = AiModelEndpointConfig.sanitizeModelName(cfg.effectiveFallbackModel)
                 ?: AiModelEndpointConfig.DEFAULT_FALLBACK_MODEL
-            return try {
-                withTimeout(PRIMARY_TIMEOUT_MS) {
-                    executeGeminiRestJsonFallback(primaryId, customKey, promptText, bitmaps)
-                }
-            } catch (e: CancellationException) {
-                currentCoroutineContext().ensureActive()
-                withTimeout(FALLBACK_TIMEOUT_MS) {
-                    executeGeminiRestJsonFallback(fallbackId, customKey, promptText, bitmaps)
-                }
-            } catch (_: Exception) {
-                withTimeout(FALLBACK_TIMEOUT_MS) {
-                    executeGeminiRestJsonFallback(fallbackId, customKey, promptText, bitmaps)
+            val candidates = listOf(primaryId, fallbackId, PUBLIC_REST_JSON_SAFETY_MODEL).distinct()
+            val restSchema = buildRestResponseSchemaJson(schemaKey)
+
+            var lastErr: Exception = firebaseErr
+            for ((idx, modelId) in candidates.withIndex()) {
+                val timeoutMs = if (idx == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
+                try {
+                    return withTimeout(timeoutMs) {
+                        executeGeminiRestJsonFallback(modelId, customKey, promptText, bitmaps, restSchema)
+                    }
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    lastErr = ce
+                } catch (restErr: Exception) {
+                    lastErr = restErr
+                    val msg = restErr.message.orEmpty()
+                    // Stop retrying immediately on invalid API key (401/403)
+                    if (msg.contains("HTTP 401") || msg.contains("HTTP 403")) {
+                        throw restErr
+                    }
                 }
             }
+            throw lastErr
         }
     }
 
@@ -306,7 +367,8 @@ class OpticalAiService(
         modelId: String,
         apiKey: String,
         promptText: String,
-        bitmaps: List<Bitmap>
+        bitmaps: List<Bitmap>,
+        restResponseSchema: JSONObject
     ): String = withContext(Dispatchers.IO) {
         val partsArray = JSONArray()
         for (bmp in bitmaps) {
@@ -330,14 +392,15 @@ class OpticalAiService(
                 "generationConfig",
                 JSONObject()
                     .put("responseMimeType", "application/json")
+                    .put("responseSchema", restResponseSchema)
                     .put("maxOutputTokens", 4096)
             )
 
-        val endpointUrl = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
-        val conn = (endpointUrl.openConnection() as HttpsURLConnection).apply {
+        val endpointUrl = URL("${restBaseUrl.trimEnd('/')}/$modelId:generateContent")
+        val conn = (endpointUrl.openConnection() as java.net.HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
-            readTimeout = 20_000
+            readTimeout = 25_000
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("x-goog-api-key", apiKey)
@@ -350,7 +413,7 @@ class OpticalAiService(
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val rawBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                throw IllegalStateException("Custom Gemini API HTTP $code")
+                throw IllegalStateException("Custom Gemini API HTTP $code ($modelId)")
             }
             val root = JSONObject(rawBody)
             val candParts = root.optJSONArray("candidates")
@@ -372,6 +435,83 @@ class OpticalAiService(
         }
     }
 
+    private suspend fun executeGeminiRestImageFallback(
+        modelId: String,
+        apiKey: String,
+        instructionText: String,
+        inputBitmap: Bitmap
+    ): Bitmap = withContext(Dispatchers.IO) {
+        val baos = ByteArrayOutputStream()
+        inputBitmap.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+        val b64In = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+
+        val partsArray = JSONArray()
+            .put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", b64In)
+                )
+            )
+            .put(JSONObject().put("text", instructionText))
+
+        val payload = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
+            .put(
+                "generationConfig",
+                JSONObject().put(
+                    "responseModalities",
+                    JSONArray().put("TEXT").put("IMAGE")
+                )
+            )
+
+        val endpointUrl = URL("${restBaseUrl.trimEnd('/')}/$modelId:generateContent")
+        val conn = (endpointUrl.openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 55_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawBody = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                throw IllegalStateException("Custom Gemini Image API HTTP $code ($modelId)")
+            }
+            val root = JSONObject(rawBody)
+            val candParts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+
+            if (candParts != null) {
+                for (i in 0 until candParts.length()) {
+                    val p = candParts.optJSONObject(i) ?: continue
+                    val inlineObj = p.optJSONObject("inlineData") ?: p.optJSONObject("inline_data")
+                    val b64Out = inlineObj?.optString("data", "").orEmpty()
+                    if (b64Out.isNotBlank()) {
+                        val bytes = Base64.decode(b64Out, Base64.DEFAULT)
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        if (decoded != null) return@withContext decoded
+                    }
+                }
+            }
+            throw IllegalStateException("Model tidak mengembalikan citra hasil sintesis.")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun downscaleForAiPayload(src: Bitmap, maxDim: Int = 768): Bitmap {
         val longest = max(src.width, src.height)
         if (longest <= maxDim) return src
@@ -381,9 +521,6 @@ class OpticalAiService(
         return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
-    /**
-     * Parses a 12-band spectral array from JSON, smoothly interpolating if a model returns 6 legacy bands.
-     */
     private fun parseAiSpectralArray12(
         arr: JSONArray?,
         defaultVal: Float,
@@ -564,18 +701,21 @@ class OpticalAiService(
         currentSliders: EditSliders
     ): SceneAutoAdaptAiResult {
         val scaled = downscaleForAiPayload(photo, 768)
-        val promptText = """
-            Sesuaikan parameter pengeditan optik foto ini agar benar-benar identik dengan kamera '${target.name}' (${target.subtitle}),
-            mengingat foto diambil dari '${source.profileName}' (oversharpen=${source.digitalOversharpenIndex}, haloOvershoot=${source.haloOvershootIndex}, microVarDeficit=${source.microVarianceDeficit}, HDR shadow=${source.hdrShadowLiftBias}).
-            Perhatikan pencahayaan spesifik di foto ini, perlindungan elipsoid kulit Oklab 3D, sorotan lampu untuk halation, dan kedalaman bayangan.
-        """.trimIndent()
-
-        val jsonStr = runJsonWithOptionalCustomKeyFallback(
-            schemaKey = "scene",
-            schema = sceneAdaptSchema,
-            bitmaps = listOf(scaled),
-            promptText = promptText
-        )
+        val jsonStr = try {
+            val promptText = """
+                Sesuaikan parameter pengeditan optik foto ini agar benar-benar identik dengan kamera '${target.name}' (${target.subtitle}),
+                mengingat foto diambil dari '${source.profileName}' (oversharpen=${source.digitalOversharpenIndex}, haloOvershoot=${source.haloOvershootIndex}, microVarDeficit=${source.microVarianceDeficit}, HDR shadow=${source.hdrShadowLiftBias}).
+                Perhatikan pencahayaan spesifik di foto ini, perlindungan elipsoid kulit Oklab 3D, sorotan lampu untuk halation, dan kedalaman bayangan.
+            """.trimIndent()
+            runJsonWithOptionalCustomKeyFallback(
+                schemaKey = "scene",
+                schema = sceneAdaptSchema,
+                bitmaps = listOf(scaled),
+                promptText = promptText
+            )
+        } finally {
+            if (scaled !== photo && !scaled.isRecycled) scaled.recycle()
+        }
         if (jsonStr.isBlank()) throw IllegalStateException("Respons Scene-Aware AI kosong.")
 
         val obj = JSONObject(jsonStr)
@@ -594,8 +734,8 @@ class OpticalAiService(
     }
 
     /**
-     * Runtime Generative Optical Film Re-Synthesis using gemini-nano-banana-2.1 (60s timeout).
-     * Strictly surfaces real errors (e.g. Blaze billing/quota requirements) without fake fallbacks.
+     * Runtime Generative Optical Film Re-Synthesis (60s timeout), with full Custom Gemini API Key REST
+     * fallback when running as a standalone sideloaded APK without `google-services.json`.
      */
     suspend fun renderGenerativeOpticalFilm(
         inputPhoto: Bitmap,
@@ -614,18 +754,54 @@ class OpticalAiService(
             }
         }
 
-        val imageModel = resolveGenerativeFilmModel()
-        return withTimeout(IMAGE_GEN_TIMEOUT_MS) {
-            val response = imageModel.generateContent(
-                content {
-                    image(scaledInput)
-                    text(instruction)
+        return try {
+            try {
+                val imageModel = resolveGenerativeFilmModel()
+                withTimeout(IMAGE_GEN_TIMEOUT_MS) {
+                    val response = imageModel.generateContent(
+                        content {
+                            image(scaledInput)
+                            text(instruction)
+                        }
+                    )
+                    val imagePart = response.candidates.firstOrNull()
+                        ?.content?.parts?.filterIsInstance<ImagePart>()
+                        ?.firstOrNull()
+                    imagePart?.image ?: throw IllegalStateException("Model tidak mengembalikan citra hasil sintesis.")
                 }
-            )
-            val imagePart = response.candidates.firstOrNull()
-                ?.content?.parts?.filterIsInstance<ImagePart>()
-                ?.firstOrNull()
-            imagePart?.image ?: throw IllegalStateException("Model tidak mengembalikan citra hasil sintesis.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (firebaseErr: Exception) {
+                val cfg = endpointProvider()
+                val customKey = AiModelEndpointConfig.sanitizeApiKey(cfg.userCustomApiKey)
+                    ?: throw firebaseErr
+                Log.w(TAG, "Firebase.ai image model unavailable (${firebaseErr.message}); executing Custom API Key REST fallback")
+                val imageModelId = AiModelEndpointConfig.sanitizeModelName(cfg.effectiveImageModel)
+                    ?: AiModelEndpointConfig.DEFAULT_IMAGE_MODEL
+                val candidates = listOf(imageModelId, PUBLIC_REST_IMAGE_SAFETY_MODEL).distinct()
+                var lastErr: Exception = firebaseErr
+                for (modelId in candidates) {
+                    try {
+                        return withTimeout(IMAGE_GEN_TIMEOUT_MS) {
+                            executeGeminiRestImageFallback(modelId, customKey, instruction, scaledInput)
+                        }
+                    } catch (ce: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        lastErr = ce
+                    } catch (restErr: Exception) {
+                        lastErr = restErr
+                        val msg = restErr.message.orEmpty()
+                        if (msg.contains("HTTP 401") || msg.contains("HTTP 403")) {
+                            throw restErr
+                        }
+                    }
+                }
+                throw lastErr
+            }
+        } finally {
+            if (scaledInput !== inputPhoto && !scaledInput.isRecycled) {
+                scaledInput.recycle()
+            }
         }
     }
 }

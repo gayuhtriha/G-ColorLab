@@ -33,9 +33,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -99,9 +102,11 @@ import com.example.data.SourceSensorDnaEntity
 import com.example.data.TargetCameraDnaEntity
 import com.example.engine.CubeLutExporter
 import com.example.engine.MediaPickerLimitHelper
+import com.example.model.CameraAspectMode
 import com.example.model.CameraBrandSystem
 import com.example.model.EditSliders
 import com.example.model.ExportJpegQuality
+import com.example.model.LutExportMode
 import com.example.viewmodel.EditorState
 import com.example.viewmodel.GenerativeFilmUiState
 import java.util.Locale
@@ -119,14 +124,20 @@ fun DarkroomEditorScreen(
     selectedBrand: CameraBrandSystem,
     personalTaste: PersonalTasteEntity?,
     exportJpegQuality: ExportJpegQuality = ExportJpegQuality.DEFAULT,
+    lutExportMode: LutExportMode = LutExportMode.PURE_TARGET_D65,
     onSelectExportJpegQuality: (ExportJpegQuality) -> Unit = {},
+    onSelectLutExportMode: (LutExportMode) -> Unit = {},
     onImportPhotos: (List<Uri>) -> Unit,
+    onAppendQueuePhotos: (List<Uri>) -> Unit = {},
+    onRemoveQueuePhoto: (Int) -> Unit = {},
     onSelectQueuePhoto: (Int) -> Unit = {},
     onExportBatchQueue: () -> Unit = {},
     onCancelBatchExport: () -> Unit = {},
     onSelectSource: (SourceSensorDnaEntity) -> Unit,
     onSelectBrand: (CameraBrandSystem) -> Unit,
     onSelectTarget: (TargetCameraDnaEntity) -> Unit,
+    onSelectEditorAspectCrop: (CameraAspectMode?) -> Unit = {},
+    onResetSliders: () -> Unit = {},
     onUpdateSliders: ((EditSliders) -> EditSliders) -> Unit,
     onUpdateSlidersInteractive: ((EditSliders) -> EditSliders) -> Unit = onUpdateSliders,
     onSliderDragFinished: () -> Unit = {},
@@ -146,6 +157,11 @@ fun DarkroomEditorScreen(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
     ) { uris ->
         if (uris.isNotEmpty()) onImportPhotos(uris)
+    }
+    val appendQueuePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = safeMaxPickItems)
+    ) { uris ->
+        if (uris.isNotEmpty()) onAppendQueuePhotos(uris)
     }
 
     val cubeLutSaver = rememberLauncherForActivityResult(
@@ -252,9 +268,14 @@ fun DarkroomEditorScreen(
                         onPickPhoto = {
                             photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                         },
+                        onAppendPhotos = {
+                            appendQueuePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        onRemoveQueuePhoto = onRemoveQueuePhoto,
                         onSelectQueuePhoto = onSelectQueuePhoto,
                         onExportBatchQueue = onExportBatchQueue,
                         onCancelBatchExport = onCancelBatchExport,
+                        onSelectAspectCrop = onSelectEditorAspectCrop,
                         onToggleBeforeAfter = onToggleBeforeAfter,
                         onUpdateSplitFraction = onUpdateSplitFraction,
                         onExportMasterJpeg = onExportMasterJpeg,
@@ -272,16 +293,20 @@ fun DarkroomEditorScreen(
                 ) {
                     DarkroomControlsSection(
                         editorState = editorState,
+                        activeTarget = activeTarget,
                         filteredTargets = filteredTargets,
                         selectedTargetId = selectedTargetId,
                         selectedBrand = selectedBrand,
                         personalTaste = personalTaste,
                         exportJpegQuality = exportJpegQuality,
+                        lutExportMode = lutExportMode,
                         onSelectExportJpegQuality = onSelectExportJpegQuality,
+                        onSelectLutExportMode = onSelectLutExportMode,
                         generativeHint = generativeHint,
                         onGenerativeHintChange = { generativeHint = it },
                         onSelectBrand = onSelectBrand,
                         onSelectTarget = onSelectTarget,
+                        onResetSliders = onResetSliders,
                         onUpdateSliders = onUpdateSliders,
                         onUpdateSlidersInteractive = onUpdateSlidersInteractive,
                         onSliderDragFinished = onSliderDragFinished,
@@ -291,7 +316,7 @@ fun DarkroomEditorScreen(
                         onOpenSaveRecipeDialog = { showSaveRecipeDialog = true },
                         onRequestExportCubeLut = {
                             cubeLutSaver.launch(
-                                CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab")
+                                CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab", lutExportMode)
                             )
                         },
                         onExportPanoramaCarousel = onExportPanoramaCarousel
@@ -315,9 +340,14 @@ fun DarkroomEditorScreen(
                     onPickPhoto = {
                         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
+                    onAppendPhotos = {
+                        appendQueuePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onRemoveQueuePhoto = onRemoveQueuePhoto,
                     onSelectQueuePhoto = onSelectQueuePhoto,
                     onExportBatchQueue = onExportBatchQueue,
                     onCancelBatchExport = onCancelBatchExport,
+                    onSelectAspectCrop = onSelectEditorAspectCrop,
                     onToggleBeforeAfter = onToggleBeforeAfter,
                     onUpdateSplitFraction = onUpdateSplitFraction,
                     onExportMasterJpeg = onExportMasterJpeg,
@@ -327,16 +357,20 @@ fun DarkroomEditorScreen(
 
                 DarkroomControlsSection(
                     editorState = editorState,
+                    activeTarget = activeTarget,
                     filteredTargets = filteredTargets,
                     selectedTargetId = selectedTargetId,
                     selectedBrand = selectedBrand,
                     personalTaste = personalTaste,
                     exportJpegQuality = exportJpegQuality,
+                    lutExportMode = lutExportMode,
                     onSelectExportJpegQuality = onSelectExportJpegQuality,
+                    onSelectLutExportMode = onSelectLutExportMode,
                     generativeHint = generativeHint,
                     onGenerativeHintChange = { generativeHint = it },
                     onSelectBrand = onSelectBrand,
                     onSelectTarget = onSelectTarget,
+                    onResetSliders = onResetSliders,
                     onUpdateSliders = onUpdateSliders,
                     onUpdateSlidersInteractive = onUpdateSlidersInteractive,
                     onSliderDragFinished = onSliderDragFinished,
@@ -346,7 +380,7 @@ fun DarkroomEditorScreen(
                     onOpenSaveRecipeDialog = { showSaveRecipeDialog = true },
                     onRequestExportCubeLut = {
                         cubeLutSaver.launch(
-                            CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab")
+                            CubeLutExporter.buildSafeLutFileName(activeTarget?.name ?: "GColorLab", lutExportMode)
                         )
                     },
                     onExportPanoramaCarousel = onExportPanoramaCarousel
@@ -363,9 +397,12 @@ private fun DarkroomCanvasSection(
     exportJpegQuality: ExportJpegQuality,
     onOpenSourceSheet: () -> Unit,
     onPickPhoto: () -> Unit,
+    onAppendPhotos: () -> Unit,
+    onRemoveQueuePhoto: (Int) -> Unit,
     onSelectQueuePhoto: (Int) -> Unit,
     onExportBatchQueue: () -> Unit,
     onCancelBatchExport: () -> Unit,
+    onSelectAspectCrop: (CameraAspectMode?) -> Unit,
     onToggleBeforeAfter: (Boolean) -> Unit,
     onUpdateSplitFraction: (Float) -> Unit,
     onExportMasterJpeg: () -> Unit,
@@ -373,7 +410,6 @@ private fun DarkroomCanvasSection(
     fillHeight: Boolean
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Top Action & Auto-EXIF Source Match Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -415,7 +451,7 @@ private fun DarkroomCanvasSection(
                     .height(48.dp)
                     .testTag("editor_import_photo_btn")
             ) {
-                Icon(Icons.Filled.PhotoLibrary, contentDescription = "Impor foto lain", modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.PhotoLibrary, contentDescription = "Impor foto baru", modifier = Modifier.size(18.dp))
             }
 
             Spacer(modifier = Modifier.width(6.dp))
@@ -456,7 +492,6 @@ private fun DarkroomCanvasSection(
             }
         }
 
-        // Main Interactive Optical Canvas (1x-4x Pinch-to-Zoom + Pan + Double-Tap Reset + Before/After Split)
         var zoomScale by remember(editorState.sourceUri) { mutableFloatStateOf(1f) }
         var panOffset by remember(editorState.sourceUri) { mutableStateOf(Offset.Zero) }
         val latestSplitEnabled by rememberUpdatedState(editorState.showBeforeAfterSplit)
@@ -493,13 +528,10 @@ private fun DarkroomCanvasSection(
                             val splitLineX = w * latestSplitFraction
                             val handleCenterY = h * 0.5f
 
-                            // Dedicated Split Thumb Handle hit-box (28dp horizontal radius x 44dp vertical radius)
                             val touchOnSplitHandle = latestSplitEnabled &&
                                 abs(firstDown.position.x - splitLineX) <= 28.dp.toPx() &&
                                 abs(firstDown.position.y - handleCenterY) <= 44.dp.toPx()
 
-                            // When zoomed in (> 1.05x), 1-finger drag pans the zoomed photo UNLESS the user
-                            // explicitly touches the central split thumb handle!
                             var draggingSplitHandle = if (zoomScale > 1.05f) {
                                 touchOnSplitHandle
                             } else {
@@ -510,7 +542,6 @@ private fun DarkroomCanvasSection(
                                 val event = awaitPointerEvent()
                                 val activePointers = event.changes.filter { it.pressed }
                                 if (activePointers.size >= 2) {
-                                    // Multi-touch always activates smooth 1x-4x Pinch-to-Zoom + Pan without moving split line
                                     draggingSplitHandle = false
                                     val zoomDelta = event.calculateZoom()
                                     val panDelta = event.calculatePan()
@@ -593,8 +624,8 @@ private fun DarkroomCanvasSection(
                         contentScale = ContentScale.Fit
                     )
 
-                    // Split Before/After Loupe Overlay (synced to zoom/pan layer + dedicated tactile split thumb handle)
-                    val origBmp = editorState.originalPreviewBitmap
+                    // Geometry-matched Before/After Split (uses comparisonOriginalBitmap with identical crop & frame padding)
+                    val origBmp = editorState.comparisonOriginalBitmap ?: editorState.originalPreviewBitmap
                     if (editorState.showBeforeAfterSplit && origBmp != null) {
                         val split = editorState.splitFraction
                         Box(
@@ -612,7 +643,6 @@ private fun DarkroomCanvasSection(
                                         end = Offset(lineX, size.height),
                                         strokeWidth = 2.dp.toPx()
                                     )
-                                    // Rangefinder brass thumb handle for conflict-free drag when zoomed > 1.05x
                                     drawCircle(
                                         color = Color(0xCC09090B),
                                         radius = 16.dp.toPx(),
@@ -649,7 +679,6 @@ private fun DarkroomCanvasSection(
                     }
                 }
 
-                // Top-Left Zoom Loupe Badge (visible when zoomed in > 1.02x; tap or double-tap canvas to reset)
                 if (zoomScale > 1.02f) {
                     Surface(
                         color = Color.Black.copy(alpha = 0.75f),
@@ -673,7 +702,6 @@ private fun DarkroomCanvasSection(
                     }
                 }
 
-                // Top-Right Live 64-Bin RGB Optical Histogram Overlay
                 RgbHistogramMiniOverlay(
                     histR = editorState.histR,
                     histG = editorState.histG,
@@ -683,7 +711,6 @@ private fun DarkroomCanvasSection(
                         .padding(10.dp)
                 )
 
-                // Bottom-Left Split Compare Toggle Pill
                 Surface(
                     color = if (editorState.showBeforeAfterSplit) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.68f),
                     shape = RoundedCornerShape(8.dp),
@@ -714,8 +741,27 @@ private fun DarkroomCanvasSection(
             }
         }
 
-        // Compact Memory-Safe Session Filmstrip & Sequential Batch Export Queue (shown when >1 photo imported)
-        if (editorState.sessionQueueUris.size > 1) {
+        // Non-Destructive Aspect Ratio Crop Selector (applies to Single Preview, Master Export & Batch Export)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item(key = "aspect_orig") {
+                FilterChip(
+                    selected = editorState.editorAspectCrop == null,
+                    onClick = { onSelectAspectCrop(null) },
+                    label = { Text("Rasio Asli", style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier.testTag("editor_aspect_original")
+                )
+            }
+            items(CameraAspectMode.entries, key = { it.name }) { mode ->
+                FilterChip(
+                    selected = editorState.editorAspectCrop == mode,
+                    onClick = { onSelectAspectCrop(mode) },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier.testTag("editor_aspect_${mode.name.lowercase()}")
+                )
+            }
+        }
+
+        if (editorState.sessionQueueUris.size > 1 || editorState.sourceUri != null && editorState.sessionQueueUris.isNotEmpty()) {
             SessionFilmstripQueueBar(
                 queueUris = editorState.sessionQueueUris,
                 activeIndex = editorState.activeQueueIndex,
@@ -723,9 +769,25 @@ private fun DarkroomCanvasSection(
                 batchCompleted = editorState.batchExportCompleted,
                 batchTotal = editorState.batchExportTotal,
                 onSelectIndex = onSelectQueuePhoto,
+                onAppendPhotos = onAppendPhotos,
+                onRemoveIndex = onRemoveQueuePhoto,
                 onExportBatch = onExportBatchQueue,
                 onCancelBatch = onCancelBatchExport
             )
+        } else if (editorState.sourceUri != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = onAppendPhotos,
+                    modifier = Modifier.testTag("editor_start_batch_queue_btn")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Tambah Foto ke Antrean Batch", style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
     }
 }
@@ -738,6 +800,8 @@ private fun SessionFilmstripQueueBar(
     batchCompleted: Int,
     batchTotal: Int,
     onSelectIndex: (Int) -> Unit,
+    onAppendPhotos: () -> Unit,
+    onRemoveIndex: (Int) -> Unit,
     onExportBatch: () -> Unit,
     onCancelBatch: () -> Unit
 ) {
@@ -778,14 +842,28 @@ private fun SessionFilmstripQueueBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                if (!isBatchExporting) {
+                    OutlinedButton(
+                        onClick = onAppendPhotos,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .height(42.dp)
+                            .testTag("editor_append_queue_btn")
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = "Tambah ke antrean", modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Tambah", style = MaterialTheme.typography.labelSmall)
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
                 if (isBatchExporting) {
                     OutlinedButton(
                         onClick = onCancelBatch,
                         contentPadding = PaddingValues(horizontal = 10.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                         modifier = Modifier
-                            .height(48.dp)
+                            .height(42.dp)
                             .testTag("editor_cancel_batch_export_btn")
                     ) {
                         Icon(
@@ -807,7 +885,7 @@ private fun SessionFilmstripQueueBar(
                         contentPadding = PaddingValues(horizontal = 12.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
                         modifier = Modifier
-                            .height(48.dp)
+                            .height(42.dp)
                             .testTag("editor_batch_export_btn")
                     ) {
                         Icon(
@@ -816,9 +894,9 @@ private fun SessionFilmstripQueueBar(
                             tint = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Batch Simpan (${queueUris.size})",
+                            text = "Batch (${queueUris.size})",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.secondary
                         )
@@ -845,7 +923,7 @@ private fun SessionFilmstripQueueBar(
                     val borderColor = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
                     Box(
                         modifier = Modifier
-                            .size(56.dp)
+                            .size(58.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .border(
                                 width = if (isSelected) 2.dp else 1.dp,
@@ -867,6 +945,26 @@ private fun SessionFilmstripQueueBar(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
+                        if (!isBatchExporting && queueUris.size > 1) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .clickable { onRemoveIndex(idx) }
+                                    .testTag("filmstrip_remove_$idx"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = "Hapus dari antrean",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
                         Surface(
                             color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.65f),
                             shape = RoundedCornerShape(topStart = 6.dp),
@@ -890,16 +988,20 @@ private fun SessionFilmstripQueueBar(
 @Composable
 private fun DarkroomControlsSection(
     editorState: EditorState,
+    activeTarget: TargetCameraDnaEntity?,
     filteredTargets: List<TargetCameraDnaEntity>,
     selectedTargetId: String,
     selectedBrand: CameraBrandSystem,
     personalTaste: PersonalTasteEntity?,
     exportJpegQuality: ExportJpegQuality,
+    lutExportMode: LutExportMode,
     onSelectExportJpegQuality: (ExportJpegQuality) -> Unit,
+    onSelectLutExportMode: (LutExportMode) -> Unit,
     generativeHint: String,
     onGenerativeHintChange: (String) -> Unit,
     onSelectBrand: (CameraBrandSystem) -> Unit,
     onSelectTarget: (TargetCameraDnaEntity) -> Unit,
+    onResetSliders: () -> Unit,
     onUpdateSliders: ((EditSliders) -> EditSliders) -> Unit,
     onUpdateSlidersInteractive: ((EditSliders) -> EditSliders) -> Unit,
     onSliderDragFinished: () -> Unit,
@@ -910,7 +1012,6 @@ private fun DarkroomControlsSection(
     onRequestExportCubeLut: () -> Unit,
     onExportPanoramaCarousel: () -> Unit
 ) {
-    // 1. Camera Brand Selector Tabs (Leica, Ricoh GR, Fujifilm, Hasselblad, Custom)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(CameraBrandSystem.entries) { brand ->
             FilterChip(
@@ -926,7 +1027,6 @@ private fun DarkroomControlsSection(
         }
     }
 
-    // 2. One-Tap Camera Profile Dial Strip
     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         items(filteredTargets, key = { it.id }) { tgt ->
             val selected = tgt.id == selectedTargetId
@@ -964,7 +1064,6 @@ private fun DarkroomControlsSection(
         }
     }
 
-    // 3. Hybrid AI Optical Controls (Scene-Aware AI Match + Generative Film Re-Synthesis)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1068,7 +1167,6 @@ private fun DarkroomControlsSection(
         }
     }
 
-    // 4. Precision 6-Stage Optical Physics Sliders & Personalization Switches
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1080,25 +1178,48 @@ private fun DarkroomControlsSection(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Konsol Fisika Optik 6-Lapis", style = MaterialTheme.typography.titleMedium)
-                TextButton(
-                    onClick = onOpenSaveRecipeDialog,
-                    modifier = Modifier.testTag("btn_save_custom_recipe")
-                ) {
-                    Icon(Icons.Filled.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Simpan Resep Baru")
+                Text(
+                    "Konsol Fisika Optik 6-Lapis",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onResetSliders,
+                        modifier = Modifier.testTag("btn_reset_sliders")
+                    ) {
+                        Icon(Icons.Filled.RestartAlt, contentDescription = "Reset slider ke default profil", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Reset")
+                    }
+                    TextButton(
+                        onClick = onOpenSaveRecipeDialog,
+                        modifier = Modifier.testTag("btn_save_custom_recipe")
+                    ) {
+                        Icon(Icons.Filled.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Simpan Resep")
+                    }
                 }
             }
 
             val s = editorState.sliders
+            val defInt = if (activeTarget?.isCustomRecipe == true) activeTarget.savedSliderIntensity else 1.0f
+            val defPop = activeTarget?.midFreqPopBoost ?: 0.72f
+            val defSkin = activeTarget?.skinProtectionDefault ?: 0.85f
+            val defGrain = activeTarget?.defaultGrain ?: 0.42f
+            val defHal = activeTarget?.redHalationStrength ?: 0.32f
+            val defFalloff = activeTarget?.preCurveCos4Vignette ?: 0.38f
+            val defWarmth = if (activeTarget?.isCustomRecipe == true) activeTarget.savedSliderWarmth else 0.0f
+
             OpticalDialSlider(
                 label = "Intensitas Karakter",
                 valueText = "${(s.intensity * 100).roundToInt()}%",
                 value = s.intensity,
                 range = 0f..1.30f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(intensity = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(intensity = defInt) } }
             )
             OpticalDialSlider(
                 label = "3D Optical Pop & De-Digitalize (MTF)",
@@ -1106,7 +1227,8 @@ private fun DarkroomControlsSection(
                 value = s.opticalPopDeDigitalize,
                 range = 0f..1f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(opticalPopDeDigitalize = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(opticalPopDeDigitalize = defPop) } }
             )
             OpticalDialSlider(
                 label = "Skin-Tone Memory Lock",
@@ -1114,7 +1236,8 @@ private fun DarkroomControlsSection(
                 value = s.skinToneLock,
                 range = 0f..1f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(skinToneLock = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(skinToneLock = defSkin) } }
             )
             OpticalDialSlider(
                 label = "Micro-Texture / X-Trans Grain",
@@ -1122,7 +1245,8 @@ private fun DarkroomControlsSection(
                 value = s.microTextureGrain,
                 range = 0f..1f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(microTextureGrain = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(microTextureGrain = defGrain) } }
             )
             OpticalDialSlider(
                 label = "Red-Layer Emulsion Halation",
@@ -1130,7 +1254,8 @@ private fun DarkroomControlsSection(
                 value = s.emulsionHalation,
                 range = 0f..1f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(emulsionHalation = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(emulsionHalation = defHal) } }
             )
             OpticalDialSlider(
                 label = "Pre-Curve Lens Cos⁴ Falloff",
@@ -1138,7 +1263,8 @@ private fun DarkroomControlsSection(
                 value = s.lensFalloff,
                 range = 0f..0.85f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(lensFalloff = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(lensFalloff = defFalloff) } }
             )
             OpticalDialSlider(
                 label = "Warmth Bias",
@@ -1146,10 +1272,10 @@ private fun DarkroomControlsSection(
                 value = s.warmthBias,
                 range = -0.45f..0.45f,
                 onValueChange = { v -> onUpdateSlidersInteractive { it.copy(warmthBias = v) } },
-                onValueChangeFinished = onSliderDragFinished
+                onValueChangeFinished = onSliderDragFinished,
+                onResetSingle = { onUpdateSliders { it.copy(warmthBias = defWarmth) } }
             )
 
-            // Signature Taste & Exhibition Optical Frame Toggles
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1191,7 +1317,6 @@ private fun DarkroomControlsSection(
         }
     }
 
-    // 5. Pro Cinema & Exhibition Export Suite (Visual-Lossless JPEG Quality + 3D LUT .cube + XPan Carousel)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1225,11 +1350,32 @@ private fun DarkroomControlsSection(
                     )
                 }
             }
+
             Text(
-                text = "Ekspor matriks warna Oklab 33×33×33 (.cube) untuk DaVinci/Premiere/Lightroom atau pecah panorama XPan 65:24 menjadi slide carousel 4:5 tanpa sambungan + bingkai Obsidian Matte.",
+                text = "Mode Referensi 3D LUT (.cube 33×33×33)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(LutExportMode.entries, key = { it.name }) { mode ->
+                    FilterChip(
+                        selected = lutExportMode == mode,
+                        onClick = { onSelectLutExportMode(mode) },
+                        label = { Text(mode.shortLabel, style = MaterialTheme.typography.labelMedium) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier.testTag("lut_mode_chip_${mode.name.lowercase()}")
+                    )
+                }
+            }
+            Text(
+                text = lutExportMode.description,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
             OutlinedButton(
                 onClick = onRequestExportCubeLut,
                 enabled = !editorState.isExportingMaster,
@@ -1247,7 +1393,7 @@ private fun DarkroomControlsSection(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    "Ekspor 3D LUT (.cube)",
+                    "Ekspor 3D LUT (.cube • ${lutExportMode.shortLabel})",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.secondary
                 )
@@ -1283,15 +1429,25 @@ private fun OpticalDialSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
-    onValueChangeFinished: () -> Unit = {}
+    onValueChangeFinished: () -> Unit = {},
+    onResetSingle: () -> Unit = {}
 ) {
     Column {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-            Text(valueText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+            Text(
+                label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                valueText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.clickable { onResetSingle() }
+            )
         }
         Slider(
             value = value,

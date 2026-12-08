@@ -86,15 +86,6 @@ data class ResolvedOpticalParams(
     val textureType: SensorTextureType
 )
 
-/**
- * G-ColorLab Universal 6-Stage Linear Floating-Point & Oklab Optical Physics Engine (API 24-36):
- * 1. Source Smartphone Sensor + Cross-Vendor Sub-Lens + Lighting + Skin-ISP Neutralizer
- * 2. Resolution-Invariant Spatial Frequency Pyramid MTF (Halo-Selective De-Sharpening + 3D Optical Pop)
- * 3. Pre-Curve Linear Cos⁴ Lens Falloff (Crop-Aware) & Dual-Path Specular Halation (Ultra HDR Gainmap + Contrast Gate)
- * 4. Perceptual Oklab Transfer + 12-Band Cosine Spectral Cross-Talk (Unity Partition)
- * 5. 3D Oklab Skin Ellipsoid Gate + Signature Taste + Soft-Knee Film-Shoulder Roll-Off
- * 6. Resolution-Invariant Spatially Correlated Micro-Texture (Micro-Variance Deficit Calibrated) + P3/Dither
- */
 object SixStageOpticalEngine {
 
     const val CPU_MAX_TILE_SIDE_PX = 512
@@ -114,12 +105,6 @@ object SixStageOpticalEngine {
         val cropOffsetY: Int get() = coreY0 - padY0
     }
 
-    /**
-     * Pure JVM-testable tile window planner enforcing:
-     * - Strictly `<= maxTileSide` (`512px` default on CPU) on every padded tile (`tileW <= maxTileSide`, `tileH <= maxTileSide`),
-     * - Minimum `64px` spatial overlap padding (`MIN_HALO_TILE_OVERLAP_PX`) clamped safely to `[0..fullW, 0..fullH]`,
-     * - Exact `cropOffsetX = coreX0 - padX0` and `cropOffsetY = coreY0 - padY0` core-box reconstruction with zero shift.
-     */
     fun computeTileSpecs(
         fullW: Int,
         fullH: Int,
@@ -167,6 +152,31 @@ object SixStageOpticalEngine {
         Executors.newFixedThreadPool(threads)
     }
 
+    /**
+     * Produces a comparison-ready original bitmap matching the exact aspect crop and optional
+     * baryta exhibition frame geometry of [processBitmap], ensuring 1:1 sub-pixel Before/After alignment.
+     */
+    fun prepareComparisonBeforeBitmap(
+        input: Bitmap,
+        targetDna: TargetCameraDnaEntity,
+        exifInfo: ExifInspectionResult?,
+        aspectCrop: CameraAspectMode? = null,
+        includeExhibitionFrame: Boolean = false,
+        preferDisplayP3: Boolean = false
+    ): Bitmap {
+        val cropped = if (aspectCrop != null) cropToAspect(input, aspectCrop) else input
+        if (!includeExhibitionFrame) return cropped
+        val framed = renderExhibitionOpticalFrame(
+            photo = cropped,
+            targetDna = targetDna,
+            exifInfo = exifInfo,
+            preferDisplayP3 = preferDisplayP3,
+            recyclePhoto = (cropped !== input),
+            isBeforeReference = true
+        )
+        return framed
+    }
+
     fun processBitmap(
         input: Bitmap,
         sourceDna: SourceSensorDnaEntity,
@@ -185,10 +195,15 @@ object SixStageOpticalEngine {
 
         val taste = if (sliders.applySignatureTaste && personalTaste != null) personalTaste else null
         val effStrength = (sliders.intensity + (taste?.preferredIntensityDelta ?: 0f)).coerceIn(0f, 1.35f)
-        if (effStrength <= 0.01f && !includeExhibitionFrame) {
+        val supportsP3 = capabilities?.supportsWideColorGamutP3 == true
+        if (effStrength <= 0.01f) {
             val copy = cropped.copy(Bitmap.Config.ARGB_8888, false)
             if (cropped !== input) cropped.recycle()
-            return copy
+            return if (includeExhibitionFrame) {
+                renderExhibitionOpticalFrame(copy, targetDna, exifInfo, supportsP3, recyclePhoto = true)
+            } else {
+                copy
+            }
         }
 
         val resolvedParams = resolveOpticalParams(
@@ -203,18 +218,16 @@ object SixStageOpticalEngine {
             preferGpu = preferGpu
         )
 
-        // Attempt GPU Tiled ES 3.0 Offscreen Pipeline first, seamlessly falling back to Tiled Multi-Thread CPU
         val graded = GpuTiledOpticalRenderer.renderTiledOrNull(cropped, resolvedParams)
             ?: processBitmapCpuTiled(cropped, resolvedParams)
 
-        // Preserve Ultra HDR Gainmap metadata on Android 14+ when not stamped with white border
         if (!includeExhibitionFrame) {
             UltraHdrGainmapHelper.preserveGainmapOnTransform(cropped, graded, android.graphics.Matrix())
         }
         if (cropped !== input) cropped.recycle()
 
         return if (includeExhibitionFrame) {
-            renderExhibitionOpticalFrame(graded, targetDna, exifInfo, resolvedParams.supportsWideGamutP3)
+            renderExhibitionOpticalFrame(graded, targetDna, exifInfo, resolvedParams.supportsWideGamutP3, recyclePhoto = true)
         } else {
             graded
         }
@@ -288,7 +301,6 @@ object SixStageOpticalEngine {
         val gGain = (1f - totalWbTintNeutralize * 0.45f).coerceIn(0.70f, 1.35f)
         val bGain = (1f - (totalWbTempNeutralize + userWarmthShift) * 0.65f + totalWbTintNeutralize * 0.20f).coerceIn(0.65f, 1.45f)
 
-        // Resolution-Invariant Spatial Scaling anchored at 4000px diagonal
         val diagScale = DeviceCapabilityResolver.computeDiagonalScale(width, height)
         val rFine = DeviceCapabilityResolver.scaleSpatialRadius(2.0f, width, height, minPx = 1, maxPx = 6)
         val rMed = DeviceCapabilityResolver.scaleSpatialRadius(22.0f, width, height, minPx = 3, maxPx = 64)
@@ -299,8 +311,6 @@ object SixStageOpticalEngine {
         val requiredConvMargin = max(rMed + rFine + 2, rHalation + 2)
         val effectiveOverlap = max(MIN_HALO_TILE_OVERLAP_PX, max(tier.tileOverlapPx, requiredConvMargin)).coerceAtMost(160)
 
-        // Low-MP Ultra-Wide safeguard: prevent over-softening 8MP-10MP ultra-wide sensors
-        // and moderate synthetic Cos⁴ vignette since rectilinear 14-18mm lenses carry natural edge falloff
         val sourceMp = exifInfo?.estimatedMegapixels ?: ((width.toLong() * height.toLong()) / 1_000_000f)
         val uwAttenuationScale = if (subLens == SubLensCategory.ULTRA_WIDE && sourceMp <= 10.2f) 0.45f else 1.0f
         val uwVignetteScale = if (subLens == SubLensCategory.ULTRA_WIDE) 0.78f else 1.0f
@@ -368,10 +378,6 @@ object SixStageOpticalEngine {
         )
     }
 
-    /**
-     * Overlap-Tiled Multi-Threaded CPU Pipeline with 100% mathematical parity to GpuTiledOpticalRenderer.
-     * Bounds memory footprint strictly per tile so 50MP images never allocate full-frame float arrays.
-     */
     fun processBitmapCpuTiled(
         input: Bitmap,
         params: ResolvedOpticalParams
@@ -404,7 +410,6 @@ object SixStageOpticalEngine {
             return outBitmap
         }
 
-        // Process tiles in bounded batches of 4 to cap peak heap usage while saturating CPU cores
         try {
             specs.chunked(4).forEach { batch ->
                 if (Thread.currentThread().isInterrupted) {
@@ -507,10 +512,6 @@ object SixStageOpticalEngine {
         )
     }
 
-    /**
-     * Pure deterministic 6-Stage CPU tile kernel operating directly on ARGB_8888 pixels.
-     * Shared by the multi-threaded tiled Bitmap pipeline and headless JVM unit tests.
-     */
     fun processArgbPixelsCpu(
         pixels: IntArray,
         tileW: Int,
@@ -594,7 +595,6 @@ object SixStageOpticalEngine {
                 val r2Norm = (dx * dx + dy2) * invMaxRad2
                 val effR2 = r2Norm * cropScaleSq
 
-                // 8-point radius-rNeighbor4 envelope for Halo-Selective De-Sharpening
                 val xLt4 = max(0, tx - r4)
                 val xRt4 = min(tileW - 1, tx + r4)
                 val p0 = baseLum[rowOff + xLt4]
@@ -625,7 +625,6 @@ object SixStageOpticalEngine {
                     deHaloDetail * cornerMtfSoft).coerceAtLeast(0f)
                 val mtfRatio = (mtfTargetY / origY).coerceIn(0.45f, 1.85f)
 
-                // Stage 3: Pre-Curve Linear Cos⁴ Optical Falloff & Specular Red-Layer Halation
                 val denom = 1f + p.cos4Strength * effR2 * 0.65f
                 val cos4Factor = 1f / (denom * denom)
                 val halGlow = halSpread[idx] * p.halStrength
@@ -634,7 +633,6 @@ object SixStageOpticalEngine {
                 val gPre = (linG[idx] * mtfRatio * cos4Factor + halGlow * 0.14f).coerceAtLeast(0f)
                 val bPre = (linB[idx] * mtfRatio * cos4Factor + halGlow * 0.03f).coerceAtLeast(0f)
 
-                // Stage 4 & Stage 5: Oklab + 3D Skin Ellipsoid Gate + 12-Band Spectral Cross-Talk
                 OklabAndStatsAnalyzer.linearRgbToOklab(rPre, gPre, bPre, oklab)
                 var okL = oklab[0]
                 var okA = oklab[1]
@@ -651,7 +649,6 @@ object SixStageOpticalEngine {
                 )
                 val skinWeight = (rawSkinEllipsoid * p.effSkinLock).coerceIn(0f, 0.96f)
 
-                // Neutralize smartphone ISP beauty-mode skin brightening & chroma skew
                 okL = (okL - p.skinBiasDeltaL * skinWeight * strengthClamped).coerceIn(0f, 1f)
                 chroma = (chroma - p.skinBiasDeltaChroma * skinWeight * strengthClamped).coerceAtLeast(0f)
 
@@ -735,15 +732,12 @@ object SixStageOpticalEngine {
                     okB = chroma * sin(rad) + splitB * (1f - skinWeight * 0.65f)
                 }
 
-                // Stage 6: Resolution-Invariant Spatially Correlated Micro-Texture + Micro-Variance Deficit Boost
                 if (p.effGrain > 0.02f) {
                     val lumEnvelope = when (p.textureType) {
                         SensorTextureType.KODAK_PORTRA_TGRAIN -> {
-                            // Tabular T-Grain: gentle on highlights & skin transitions, velvety across midtones
                             (3.6f * okL * (1f - okL)).coerceIn(0.06f, 0.88f) * (1f - skinWeight * 0.28f)
                         }
                         SensorTextureType.KODAK_GOLD_HALIDE -> {
-                            // 200 ASA consumer negative: slightly richer organic silver-halide texture in shadows & midtones
                             ((4.1f * okL * (1f - okL)).coerceIn(0.10f, 1f) * (1f + zs * 0.18f)).coerceAtMost(1.08f)
                         }
                         else -> (4f * okL * (1f - okL)).coerceIn(0.08f, 1f)
@@ -782,9 +776,6 @@ object SixStageOpticalEngine {
         return 0.5f * (u1 + u2)
     }
 
-    /**
-     * Evaluates continuous, tile-seamless, resolution-invariant correlated sensor/emulsion grain at (globalX, globalY).
-     */
     internal fun evaluateResolutionInvariantGrain(
         globalX: Int,
         globalY: Int,
@@ -824,18 +815,15 @@ object SixStageOpticalEngine {
             }
             SensorTextureType.HASSELBLAD_PURE_16BIT -> crisp * 0.35f + smoothClump * 0.15f
             SensorTextureType.KODAK_PORTRA_TGRAIN -> {
-                // Ultra-fine Tabular T-Grain emulsion: smooth flat-crystal overlap with soft harmonic micro-detail
                 val fineTabular = hashGaussianCoord(floor(sx * 1.35f).toInt(), floor(sy * 1.35f).toInt())
                 val raw = smoothClump * 0.70f + fineTabular * 0.24f
                 raw / (1f + abs(raw) * 0.22f)
             }
             SensorTextureType.KODAK_GOLD_HALIDE -> {
-                // Consumer 200 ASA color negative silver-halide dye clouds: warm organic mid/shadow texture
                 val coarseCloud = hashGaussianCoord(floor(sx * 0.68f).toInt(), floor(sy * 0.68f).toInt())
                 smoothClump * 0.68f + coarseCloud * 0.26f + crisp * 0.34f
             }
             SensorTextureType.ILFORD_HP5_CUBIC_400 -> {
-                // Pure 400 ASA monochrome cubic silver crystal clusters with crisp darkroom print micro-acutance
                 val microSilver = hashGaussianCoord(floor(sx * 2.15f).toInt(), floor(sy * 2.15f).toInt())
                 val v = crisp * 0.56f + smoothClump * 0.48f + microSilver * 0.28f
                 v * (1f + abs(v) * 0.28f)
@@ -843,7 +831,7 @@ object SixStageOpticalEngine {
         }
     }
 
-    private fun cropToAspect(src: Bitmap, mode: CameraAspectMode): Bitmap {
+    internal fun cropToAspect(src: Bitmap, mode: CameraAspectMode): Bitmap {
         val srcRatio = src.width.toFloat() / src.height.toFloat()
         val isPortrait = src.height > src.width && mode != CameraAspectMode.XPAN_65_24
         val targetRatio = if (isPortrait) {
@@ -876,9 +864,6 @@ object SixStageOpticalEngine {
         return cropped
     }
 
-    /**
-     * O(N) sliding-window separable box blur in floating-point space.
-     */
     private fun boxBlurSeparable(src: FloatArray, dst: FloatArray, tmp: FloatArray, w: Int, h: Int, radius: Int) {
         val r = radius.coerceIn(1, max(1, min(w, h) / 2))
         val invWindow = 1f / (2 * r + 1)
@@ -907,11 +892,13 @@ object SixStageOpticalEngine {
         }
     }
 
-    private fun renderExhibitionOpticalFrame(
+    internal fun renderExhibitionOpticalFrame(
         photo: Bitmap,
         targetDna: TargetCameraDnaEntity,
         exifInfo: ExifInspectionResult?,
-        preferDisplayP3: Boolean
+        preferDisplayP3: Boolean,
+        recyclePhoto: Boolean = true,
+        isBeforeReference: Boolean = false
     ): Bitmap {
         val sidePad = (min(photo.width, photo.height) * 0.045f).roundToInt().coerceAtLeast(18)
         val bottomPad = (sidePad * 2.5f).roundToInt()
@@ -925,7 +912,7 @@ object SixStageOpticalEngine {
 
         val dotRadius = (bottomPad * 0.095f).coerceAtLeast(4f)
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(229, 57, 53)
+            color = if (isBeforeReference) Color.rgb(124, 128, 136) else Color.rgb(229, 57, 53)
             style = Paint.Style.FILL
         }
         val textY = photo.height + sidePad + bottomPad * 0.58f
@@ -936,15 +923,17 @@ object SixStageOpticalEngine {
             textSize = (bottomPad * 0.25f).coerceAtLeast(13f)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
+        val leftLabel = if (isBeforeReference) "ORIGINAL SENSOR" else targetDna.name.uppercase()
         canvas.drawText(
-            targetDna.name.uppercase(),
+            leftLabel,
             sidePad + dotRadius * 3.0f,
             textY,
             titlePaint
         )
 
         val metaText = exifInfo?.let {
-            "${it.focalLength35mm}MM  f/${it.fNumber}  ${it.shutterSpeed}  ISO${it.iso}  •  G-COLORLAB"
+            val cleanF = String.format(java.util.Locale.US, "%.1f", it.fNumber).removeSuffix(".0")
+            "${it.focalLength35mm}MM  f/$cleanF  ${it.shutterSpeed}  ISO${it.iso}  •  G-COLORLAB"
         } ?: "OPTICAL DUAL-DNA  •  G-COLORLAB"
 
         val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -955,12 +944,15 @@ object SixStageOpticalEngine {
         }
         canvas.drawText(metaText, (outW - sidePad).toFloat(), textY, metaPaint)
 
-        photo.recycle()
+        if (recyclePhoto && !photo.isRecycled) {
+            photo.recycle()
+        }
         return framed
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
     private object Api26BitmapColorSpaceHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.O)
         fun createDisplayP3Bitmap(width: Int, height: Int): Bitmap {
             return try {
                 val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)

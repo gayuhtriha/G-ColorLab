@@ -1,0 +1,72 @@
+name: G-ColorLab Android CI & Release APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Jakarta
+  JAVA_VERSION: '21'
+
+permissions:
+  contents: write
+
+jobs:
+  build-test-release:
+    name: Build, Unit + Robolectric QA, Lint & APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Ensure Android SDK Platform 36.1 & Licenses
+        run: |
+          SDKMGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" --install "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Setup Gradle 9.3.1 & Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Run Full Unit & Robolectric QA Suite
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Run Android Lint Static Verification
+        run: gradle :app:lintDebug --no-daemon --stacktrace
+
+      - name: Assemble Signed Debug APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare Versioned APK Artifact
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/G-ColorLab-v1.1.0-universal.apk
+
+      - name: Upload APK & QA Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: g-colorlab-apk-and-qa-reports
+          path: |
+            dist/G-ColorLab-v1.1.0-universal.apk
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.html
+
+      - name: Publish GitHub Release on Version Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/G-ColorLab-v1.1.0-universal.apk

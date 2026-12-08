@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="locked_isp_camera"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_camera"
+        android:shortcutShortLabel="@string/shortcut_camera_short"
+        android:shortcutLongLabel="@string/shortcut_camera_long">
+        <intent
+            android:action="com.example.action.OPEN_LOCKED_CAMERA"
+            android:targetPackage="com.aistudio.gcolorlab.rxmvtq"
+            android:targetClass="com.example.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="optical_darkroom"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_darkroom"
+        android:shortcutShortLabel="@string/shortcut_darkroom_short"
+        android:shortcutLongLabel="@string/shortcut_darkroom_long">
+        <intent
+            android:action="com.example.action.OPEN_DARKROOM"
+            android:targetPackage="com.aistudio.gcolorlab.rxmvtq"
+            android:targetClass="com.example.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

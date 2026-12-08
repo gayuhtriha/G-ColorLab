@@ -157,7 +157,7 @@ object GpuTiledOpticalRenderer {
 
         try {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == null || display == EGL14.EGL_NO_DISPLAY) {
+            if (display == EGL14.EGL_NO_DISPLAY) {
                 eglUnavailableOnDevice = true
                 return null
             }
@@ -188,7 +188,7 @@ object GpuTiledOpticalRenderer {
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
             context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+            if (context == EGL14.EGL_NO_CONTEXT) {
                 eglUnavailableOnDevice = true
                 EGL14.eglTerminate(display)
                 return null
@@ -196,11 +196,11 @@ object GpuTiledOpticalRenderer {
 
             val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 4, EGL14.EGL_HEIGHT, 4, EGL14.EGL_NONE)
             surface = EGL14.eglCreatePbufferSurface(display, configs[0], pbufAttribs, 0)
-            if (surface == null || surface == EGL14.EGL_NO_SURFACE ||
+            if (surface == EGL14.EGL_NO_SURFACE ||
                 !EGL14.eglMakeCurrent(display, surface, surface, context)
             ) {
                 eglUnavailableOnDevice = true
-                if (surface != null && surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
                 EGL14.eglDestroyContext(display, context)
                 EGL14.eglTerminate(display)
                 return null

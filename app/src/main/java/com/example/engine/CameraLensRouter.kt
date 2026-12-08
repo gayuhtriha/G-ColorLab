@@ -215,16 +215,8 @@ object CameraLensRouter {
             it.parentLogicalId == primaryLogical.cameraId && it.focal35mm in 21..40
         }
         val mainFocal35 = physicalMainMatch?.focal35mm ?: primaryLogical.focal35mm.coerceIn(22, 35)
-        val mainRawFocal = if ((physicalMainMatch?.rawFocalMm ?: 0f) > 0f) {
-            physicalMainMatch!!.rawFocalMm
-        } else {
-            primaryLogical.rawFocalMm
-        }
-        val mainFNumber = if ((physicalMainMatch?.fNumber ?: 0f) > 0f) {
-            physicalMainMatch!!.fNumber
-        } else {
-            primaryLogical.fNumber
-        }
+        val mainRawFocal = physicalMainMatch?.rawFocalMm?.takeIf { it > 0f } ?: primaryLogical.rawFocalMm
+        val mainFNumber = physicalMainMatch?.fNumber?.takeIf { it > 0f } ?: primaryLogical.fNumber
 
         val usesLogicalSat = primaryLogical.minZoomRatio <= 0.88f
 
@@ -711,8 +703,9 @@ object CameraLensRouter {
         )
     }
 
-    @RequiresApi(Build.VERSION_CODES.R)
     private object Api30ZoomRangeHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.R)
         fun getZoomRatioRange(chars: CameraCharacteristics): Pair<Float, Float>? {
             return try {
                 val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return null
@@ -723,8 +716,9 @@ object CameraLensRouter {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.P)
     private object Api28PhysicalCameraHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.P)
         fun getPhysicalIds(chars: CameraCharacteristics): Set<String> {
             return try {
                 chars.physicalCameraIds
@@ -733,6 +727,8 @@ object CameraLensRouter {
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.P)
         @OptIn(ExperimentalCamera2Interop::class)
         fun <T> applyPhysicalCameraId(ext: Camera2Interop.Extender<T>, physicalId: String) {
             try {
@@ -743,8 +739,9 @@ object CameraLensRouter {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.P)
     private object Api28CameraXPhysicalHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.P)
         @OptIn(ExperimentalCamera2Interop::class)
         fun collectPhysicalIds(
             info: CameraInfo,

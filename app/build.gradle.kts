@@ -8,6 +8,39 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+// Auto-generate local debug.keystore on fresh clones or CI runners so debug builds never fail
+val ensureDebugKeystore = tasks.register("ensureDebugKeystore") {
+  val ksFile = rootProject.file("debug.keystore")
+  outputs.file(ksFile)
+  onlyIf { !ksFile.exists() }
+  doLast {
+    val isWin = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    val keytoolExe = File(System.getProperty("java.home"), if (isWin) "bin/keytool.exe" else "bin/keytool")
+    val cmd = listOf(
+      if (keytoolExe.exists()) keytoolExe.absolutePath else "keytool",
+      "-genkeypair",
+      "-keystore", ksFile.absolutePath,
+      "-storepass", "android",
+      "-alias", "androiddebugkey",
+      "-keypass", "android",
+      "-keyalg", "RSA",
+      "-keysize", "2048",
+      "-validity", "10000",
+      "-dname", "CN=Android Debug,O=Android,C=US"
+    )
+    val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+    val out = proc.inputStream.bufferedReader().readText()
+    val code = proc.waitFor()
+    if (code != 0) {
+      throw GradleException("Failed generating debug.keystore (exit $code): $out")
+    }
+  }
+}
+
+tasks.matching { it.name == "validateSigningDebug" || it.name == "packageDebug" }.configureEach {
+  dependsOn(ensureDebugKeystore)
+}
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -16,8 +49,8 @@ android {
     applicationId = "com.aistudio.gcolorlab.rxmvtq"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -103,6 +136,7 @@ dependencies {
   implementation(libs.androidx.compose.ui.graphics)
   implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
+  implementation(libs.androidx.exifinterface)
   // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)

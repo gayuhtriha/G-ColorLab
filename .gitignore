@@ -9,7 +9,8 @@
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
 .DS_Store
-/build
+build/
+dist/
 /captures
 .externalNativeBuild
 .cxx

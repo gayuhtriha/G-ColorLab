@@ -47,7 +47,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.engine.DeviceCapabilityResolver
 import com.example.engine.ShareIntentValidator
 import com.example.engine.VolumeShutterController
 import com.example.firebase.configureAppCheck
@@ -71,17 +70,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Mandatory App Check configuration with launch intent before any UI or Firebase calls
         configureAppCheck(this, intent)
 
-        // Enable Display P3 Wide Color Gamut window rendering dynamically on supported API 26+ displays
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val wideSupported = resources.configuration.let { cfg ->
-                Api26WindowColorModeHelper.enableWideGamutIfSupported(window, cfg.isScreenWideColorGamut)
-            }
-            if (!wideSupported) {
-                // Clean sRGB standard window mode
-            }
+            Api26WindowColorModeHelper.enableWideGamutIfSupported(
+                window,
+                resources.configuration.isScreenWideColorGamut
+            )
         }
 
         lastHandledShareSignature = savedInstanceState?.getString(KEY_LAST_HANDLED_SHARE_SIGNATURE)
@@ -116,11 +111,18 @@ class MainActivity : ComponentActivity() {
         handleIncomingExternalIntent(intent)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (VolumeShutterController.handleKeyEvent(event)) {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && VolumeShutterController.handleKeyEvent(event)) {
             return true
         }
-        return super.dispatchKeyEvent(event)
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && VolumeShutterController.handleKeyEvent(event)) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun handleIncomingExternalIntent(incoming: Intent?) {
@@ -152,8 +154,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
     private object Api26WindowColorModeHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.O)
         fun enableWideGamutIfSupported(window: Window, isWideGamutDisplay: Boolean): Boolean {
             if (!isWideGamutDisplay) return false
             return try {
@@ -195,8 +198,8 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
     val vaultMessage by viewModel.vaultMessage.collectAsStateWithLifecycle()
     val aiEndpointConfig by viewModel.aiEndpointConfig.collectAsStateWithLifecycle()
     val exportJpegQuality by viewModel.exportJpegQuality.collectAsStateWithLifecycle()
+    val lutExportMode by viewModel.lutExportMode.collectAsStateWithLifecycle()
 
-    // BackHandler on secondary tabs returns cleanly to STUDIO_HUB
     BackHandler(enabled = currentTab != AppTab.STUDIO_HUB) {
         viewModel.selectTab(AppTab.STUDIO_HUB)
     }
@@ -285,6 +288,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             onDismissVaultMessage = viewModel::clearVaultMessage,
                             onNavigateTab = viewModel::selectTab,
                             onImportPhotosToEditor = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = true) },
+                            onReopenSavedEdit = viewModel::reopenSavedEditSession,
                             onSelectTargetAndOpenEditor = { tgt ->
                                 viewModel.selectTargetProfile(tgt)
                                 viewModel.selectTab(AppTab.DARKROOM_EDITOR)
@@ -327,10 +331,7 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             feedbackMessage = cameraFeedback,
                             onSelectTarget = viewModel::selectTargetProfile,
                             onSelectAspect = viewModel::setCameraAspect,
-                            onToggleCalibrationMode = {
-                                if (isCamCalibMode) viewModel.selectTab(AppTab.LIVE_CAMERA)
-                                else viewModel.openCameraForInternalCalibration()
-                            },
+                            onToggleCalibrationMode = viewModel::toggleCameraCalibrationMode,
                             onPhotoCaptured = viewModel::handleLockedCameraCapture,
                             onOpenEditor = { viewModel.selectTab(AppTab.DARKROOM_EDITOR) }
                         )
@@ -344,14 +345,20 @@ fun GColorLabRootApp(viewModel: GColorLabViewModel = viewModel()) {
                             selectedBrand = selectedBrand,
                             personalTaste = personalTaste,
                             exportJpegQuality = exportJpegQuality,
+                            lutExportMode = lutExportMode,
                             onSelectExportJpegQuality = viewModel::setExportJpegQuality,
+                            onSelectLutExportMode = viewModel::setLutExportMode,
                             onImportPhotos = { uris -> viewModel.loadPhotosIntoEditor(uris, openEditorTab = false) },
+                            onAppendQueuePhotos = viewModel::appendPhotosToEditorQueue,
+                            onRemoveQueuePhoto = viewModel::removeQueuePhotoAt,
                             onSelectQueuePhoto = viewModel::selectQueuePhoto,
                             onExportBatchQueue = viewModel::exportBatchQueueToGallery,
                             onCancelBatchExport = viewModel::cancelBatchExport,
                             onSelectSource = viewModel::selectSourceProfile,
                             onSelectBrand = viewModel::selectBrandFilter,
                             onSelectTarget = viewModel::selectTargetProfile,
+                            onSelectEditorAspectCrop = viewModel::setEditorAspectCrop,
+                            onResetSliders = viewModel::resetCurrentSlidersToProfileDefault,
                             onUpdateSliders = viewModel::updateSliders,
                             onUpdateSlidersInteractive = viewModel::updateSlidersInteractive,
                             onSliderDragFinished = viewModel::finishSliderInteractiveDrag,

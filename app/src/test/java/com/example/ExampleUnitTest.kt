@@ -664,28 +664,28 @@ class ExampleUnitTest {
         // 1. Cross-version 3rd-party camera apps must deduplicate to a single *_3p_<base> signatureKey
         val (oc152, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "OpenCamera 1.52.1"
         )
         val (oc153, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "OpenCamera v1.53.0 (Code 94)"
         )
-        assertEquals("xiaomi_24069pc21g_3p_opencamera", oc152)
+        assertEquals("xiaomi_oem_device_3p_opencamera", oc152)
         assertEquals(oc152, oc153)
 
         val (ps82, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "ProShot v8.2"
         )
         val (ps815, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "ProShot 8.15.4 build 402"
         )
-        assertEquals("xiaomi_24069pc21g_3p_proshot", ps82)
+        assertEquals("xiaomi_oem_device_3p_proshot", ps82)
         assertEquals(ps82, ps815)
 
         // Single-digit product branding ("Camera FV-5") stays intact while stripping version
@@ -705,23 +705,23 @@ class ExampleUnitTest {
 
         // Legacy *_sw_<app_ver> keys from older vaults normalize seamlessly to *_3p_<app_base>
         assertEquals(
-            "xiaomi_24069pc21g_3p_opencamera",
-            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_24069pc21g_sw_opencamera_1_52_1")
+            "xiaomi_oem_device_3p_opencamera",
+            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_oem_device_sw_opencamera_1_52_1")
         )
         assertEquals(
-            "xiaomi_24069pc21g_3p_proshot",
-            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_24069pc21g_3p_proshot_v8_2")
+            "xiaomi_oem_device_3p_proshot",
+            ExifAndVaultManager.normalizeImportedSignatureKey("xiaomi_oem_device_3p_proshot_v8_2")
         )
 
         // 2. Stock OS firmware build IDs in EXIF Software must map cleanly to *_stock across OTA updates
         val (stockHyperOs, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "OS1.0.9.0.UNPMIXM"
         )
         val (stockAosp, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "UKQ1.240116.001"
         )
         val (stockOneUi, _) = ExifAndVaultManager.buildSourceSignatureKey(
@@ -729,14 +729,14 @@ class ExampleUnitTest {
             model = "SM-S928B",
             software = "S928BXXU1AXCA"
         )
-        assertEquals("xiaomi_24069pc21g_stock", stockHyperOs)
+        assertEquals("xiaomi_oem_device_stock", stockHyperOs)
         assertEquals(stockHyperOs, stockAosp)
         assertEquals("samsung_sm_s928b_stock", stockOneUi)
 
         // Internal Locked-ISP Camera always resolves to canonical key
         val (internalKey, _) = ExifAndVaultManager.buildSourceSignatureKey(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "G-ColorLab Locked-ISP v1"
         )
         assertEquals(CuratedCameraProfiles.INTERNAL_PIPELINE_KEY, internalKey)
@@ -868,7 +868,7 @@ class ExampleUnitTest {
         // 2. SourceSensorDna: 0 samples -> Batch 1 (100% pure empirical) -> Batch 2 (cumulative) -> Reset (0 samples)
         val dummyExif = ExifInspectionResult(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "G-ColorLab Locked-ISP",
             exifSignatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
             displaySourceLabel = "Kamera Internal G-ColorLab",
@@ -1311,10 +1311,10 @@ class ExampleUnitTest {
         // 1. Reject already-graded G-ColorLab exports to prevent self-feedback loops
         val gradedExif = ExifInspectionResult(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "G-ColorLab • Leica M11 Classic",
-            exifSignatureKey = "xiaomi_24069pc21g_stock",
-            displaySourceLabel = "Xiaomi 24069PC21G (Stock ISP)",
+            exifSignatureKey = "xiaomi_oem_device_stock",
+            displaySourceLabel = "Xiaomi OEM device (Stock ISP)",
             focalLength35mm = 26,
             subLens = SubLensCategory.MAIN_WIDE,
             fNumber = 1.59f,
@@ -1333,10 +1333,10 @@ class ExampleUnitTest {
         // 2. Reject non-camera screenshots / chat downloads lacking both Make/Model and ExposureTime
         val screenshotExif = ExifInspectionResult(
             make = "Xiaomi",
-            model = "24069PC21G",
+            model = "OEM device",
             software = "",
-            exifSignatureKey = "xiaomi_24069pc21g_stock",
-            displaySourceLabel = "Xiaomi 24069PC21G (Stock ISP)",
+            exifSignatureKey = "xiaomi_oem_device_stock",
+            displaySourceLabel = "Xiaomi OEM device (Stock ISP)",
             focalLength35mm = 26,
             subLens = SubLensCategory.MAIN_WIDE,
             fNumber = 1.8f,
@@ -1454,7 +1454,7 @@ class ExampleUnitTest {
         assertTrue(abs(params8.rGain - 1f) > abs(params1.rGain - 1f) * 4f)
         assertTrue(abs(params8.bGain - 1f) > abs(params1.bGain - 1f) * 4f)
 
-        // 2. POCO F6 Fixed-Focus AF Guard (ID=2 IMX355 0.6x & ID=1 OV20B Front have minFocusDistance=0.0f)
+        // 2. OEM device Fixed-Focus AF Guard (ID=2 IMX355 0.6x & ID=1 OV20B Front have minFocusDistance=0.0f)
         assertFalse(
             "Fixed-focus 0.6x / Front lens (0.0 diopters) must NEVER fire AF_TRIGGER_START",
             DirectCamera2Math.shouldTriggerAfOnTap(minimumFocusDistanceDiopters = 0.0f, availableAfModes = intArrayOf(0, 1, 4))

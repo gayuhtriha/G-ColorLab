@@ -60,6 +60,20 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         if (existingSources.isEmpty()) {
             dao.upsertSourceProfile(CuratedCameraProfiles.createInitialInternalSourceProfile())
             dao.upsertSourceProfile(CuratedCameraProfiles.createInitialStockExternalProfile())
+        } else {
+            val localModel = (android.os.Build.MODEL ?: "").trim()
+            if (localModel.length >= 2) {
+                existingSources.forEach { src ->
+                    if (src.profileName.contains(localModel, ignoreCase = true)) {
+                        val sanitizedName = if (src.pipelineType == PipelineSourceType.INTERNAL_LOCKED_CAMERA.name) {
+                            "Kamera Internal G-ColorLab"
+                        } else {
+                            "Kamera Bawaan Perangkat Utama"
+                        }
+                        dao.upsertSourceProfile(src.copy(profileName = sanitizedName))
+                    }
+                }
+            }
         }
         if (dao.getPersonalTasteOnce() == null) {
             dao.upsertPersonalTaste(PersonalTasteEntity())
@@ -221,6 +235,8 @@ class GColorLabRepository(private val dao: GColorLabDao) {
             isCustomRecipe = true,
             savedSliderIntensity = sliders.intensity,
             savedSliderWarmth = sliders.warmthBias,
+            savedOpticalFrameStamp = sliders.opticalFrameStamp,
+            savedApplySignatureTaste = sliders.applySignatureTaste,
             sortOrder = 100,
             updatedAt = System.currentTimeMillis()
         )
@@ -233,7 +249,8 @@ class GColorLabRepository(private val dao: GColorLabDao) {
         sourceProfile: SourceSensorDnaEntity,
         targetProfile: TargetCameraDnaEntity,
         exifInfo: ExifInspectionResult?,
-        sliders: EditSliders
+        sliders: EditSliders,
+        sourceInputUri: String = ""
     ) {
         val curTaste = dao.getPersonalTasteOnce() ?: PersonalTasteEntity()
         val alpha = 0.22f // Smooth EMA adaptation to user's personal eye
@@ -265,7 +282,10 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                 brandName = targetProfile.brandSystem,
                 subLensLabel = exifInfo?.subLens?.shortTag ?: SubLensCategory.MAIN_WIDE.shortTag,
                 lightingLabel = exifInfo?.detectedLighting?.label ?: LightingBucket.DAYLIGHT.label,
-                exifSummary = exifInfo?.let { "${it.focalLength35mm}mm • f/${it.fNumber} • ISO ${it.iso}" } ?: "26mm • Master Optical"
+                exifSummary = exifInfo?.let { "${it.focalLength35mm}mm • f/${it.fNumber} • ISO ${it.iso}" } ?: "26mm • Master Optical",
+                sourceInputUri = sourceInputUri,
+                targetProfileId = targetProfile.id,
+                slidersJson = sliders.toJsonString()
             )
         )
     }
@@ -498,6 +518,8 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                         isCustomRecipe = o.optBoolean("isCustomRecipe", true),
                         savedSliderIntensity = clampVaultFloat(o.optDouble("savedSliderIntensity", 1.0), 1.0f, 0.20f, 1.35f),
                         savedSliderWarmth = clampVaultFloat(o.optDouble("savedSliderWarmth", 0.0), 0.0f, -0.50f, 0.50f),
+                        savedOpticalFrameStamp = o.optBoolean("savedOpticalFrameStamp", false),
+                        savedApplySignatureTaste = o.optBoolean("savedApplySignatureTaste", false),
                         aiOpticalNotes = o.optString("aiOpticalNotes", "").take(400),
                         sortOrder = o.optInt("sortOrder", 90).coerceIn(45, 200),
                         regularizationLambda = clampVaultFloat(
@@ -636,6 +658,21 @@ class GColorLabRepository(private val dao: GColorLabDao) {
                 return SourceSampleVerdict.REJECTED_MISSING_CAMERA_EXIF
             }
             return SourceSampleVerdict.ACCEPTED
+        }
+
+        /**
+         * Anti-Contamination Gate for Target Camera/Film Reference Lab:
+         * Rejects photos already exported/graded by G-ColorLab so users cannot train a target film profile
+         * on G-ColorLab's own synthetic output.
+         */
+        fun validateTargetReferenceSample(exif: ExifInspectionResult): Boolean {
+            if (exif.software.contains("G-ColorLab", ignoreCase = true)) {
+                return false
+            }
+            if (exif.isInternalLockedPipeline && exif.software.contains("Optical Engine", ignoreCase = true)) {
+                return false
+            }
+            return true
         }
 
         /**

@@ -24,9 +24,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -102,6 +102,7 @@ fun StudioHubScreen(
     onDismissVaultMessage: () -> Unit,
     onNavigateTab: (AppTab) -> Unit,
     onImportPhotosToEditor: (List<Uri>) -> Unit,
+    onReopenSavedEdit: (SavedEditEntity) -> Unit = {},
     onSelectTargetAndOpenEditor: (TargetCameraDnaEntity) -> Unit,
     onExportVault: (Uri) -> Unit,
     onImportVault: (Uri) -> Unit,
@@ -144,7 +145,6 @@ fun StudioHubScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // 1. Hero Optical Rangefinder Header Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -200,7 +200,7 @@ fun StudioHubScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "Belajar seumur hidup dari Sensor DNA smartphone Anda untuk replikasi optik Leica, Ricoh GR, Fujifilm, Hasselblad, Kodak & Ilford.",
+                                text = "Belajar seumur hidup dari Sensor DNA perangkat Anda untuk replikasi optik Leica, Ricoh GR, Fujifilm, Hasselblad, Kodak & Ilford.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
@@ -211,7 +211,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // Optional Vault Status Toast Banner
             if (!vaultMessage.isNullOrBlank()) {
                 item {
                     Surface(
@@ -231,7 +230,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // 2. Primary Action Buttons (Locked-ISP Camera & Gallery Photo Picker)
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -281,7 +279,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // 3. Active Lifelong Dual-DNA Coupling Status Card
             item {
                 Card(
                     modifier = Modifier
@@ -384,7 +381,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // 4. Camera Brand & Analog Film Optical Library Strip
             item {
                 val filteredHubTargets = remember(targetProfiles, hubBrandFilter) {
                     if (hubBrandFilter == "ALL") {
@@ -520,7 +516,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // 5. Portable Lifelong .gclab Vault Backup & Restore Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -577,12 +572,11 @@ fun StudioHubScreen(
                 }
             }
 
-            // 6. Recent Master Outputs History
             if (savedEdits.isNotEmpty()) {
                 item {
                     Column {
                         Text(
-                            text = "Riwayat Hasil Master (JPEG ${exportJpegQuality.quality}%)",
+                            text = "Riwayat Hasil Master (Buka Sesi Non-Destruktif)",
                             style = MaterialTheme.typography.titleLarge
                         )
                         Spacer(modifier = Modifier.height(10.dp))
@@ -590,24 +584,36 @@ fun StudioHubScreen(
                             items(savedEdits, key = { it.id }) { item ->
                                 Card(
                                     modifier = Modifier
-                                        .width(165.dp)
-                                        .clickable {
-                                            runCatching { Uri.parse(item.outputUri) }.getOrNull()?.let {
-                                                onImportPhotosToEditor(listOf(it))
-                                            }
-                                        },
+                                        .width(172.dp)
+                                        .clickable { onReopenSavedEdit(item) },
                                     shape = MaterialTheme.shapes.medium,
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                                 ) {
                                     Column {
-                                        AsyncImage(
-                                            model = item.outputUri,
-                                            contentDescription = item.targetProfileName,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(115.dp),
-                                            contentScale = ContentScale.Crop
-                                        )
+                                        Box {
+                                            AsyncImage(
+                                                model = item.outputUri,
+                                                contentDescription = item.targetProfileName,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(115.dp),
+                                                contentScale = ContentScale.Crop
+                                            )
+                                            if (item.sourceInputUri.isNotBlank()) {
+                                                Surface(
+                                                    color = Color.Black.copy(alpha = 0.72f),
+                                                    shape = RoundedCornerShape(bottomStart = 6.dp),
+                                                    modifier = Modifier.align(Alignment.TopEnd)
+                                                ) {
+                                                    Text(
+                                                        text = "RAW SESI",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.secondary,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Column(modifier = Modifier.padding(10.dp)) {
                                             Text(
                                                 text = item.targetProfileName,
@@ -630,7 +636,6 @@ fun StudioHubScreen(
                 }
             }
 
-            // 7. Compact Future-Proof AI Model Endpoint Footer Trigger
             item {
                 Row(
                     modifier = Modifier

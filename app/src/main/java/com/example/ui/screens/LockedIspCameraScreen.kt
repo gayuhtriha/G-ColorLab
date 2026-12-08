@@ -5,10 +5,14 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.os.Build
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +44,8 @@ import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -84,6 +90,7 @@ import com.example.data.TargetCameraDnaEntity
 import com.example.engine.CapturedLensMetadata
 import com.example.engine.DirectCamera2Controller
 import com.example.engine.DirectCamera2Math
+import com.example.engine.OpticalViewfinderColorMatrix
 import com.example.engine.VolumeShutterController
 import com.example.model.CameraAspectMode
 import com.example.model.CameraFlashMode
@@ -134,6 +141,7 @@ fun LockedIspCameraScreen(
     var focusTapPointPx by remember { mutableStateOf<Offset?>(null) }
     var evStops by remember { mutableFloatStateOf(0f) }
     var flashMode by remember { mutableStateOf(CameraFlashMode.OFF) }
+    var aeAwbLocked by remember { mutableStateOf(false) }
     var localCaptureBusy by remember { mutableStateOf(false) }
 
     LaunchedEffect(focusTapPointPx) {
@@ -224,6 +232,7 @@ fun LockedIspCameraScreen(
             onLensFallbackToMain = { blockedId, reason ->
                 blockedCameraIds = blockedCameraIds + blockedId
                 selectedLensKey = "1x"
+                aeAwbLocked = false
                 localLensNotice = reason
             }
         )
@@ -236,7 +245,19 @@ fun LockedIspCameraScreen(
         }
     }
 
-    // Bind native Camera2 session & lifecycle observer cleanly
+    // Real-time 60fps GPU hardware-layer ColorMatrix preview (true panchromatic B&W for Ilford/Monochrom & film tones)
+    LaunchedEffect(activeTarget?.id, isCalibrationMode) {
+        val matrixFloats = if (isCalibrationMode) {
+            OpticalViewfinderColorMatrix.identityMatrix()
+        } else {
+            OpticalViewfinderColorMatrix.forTargetProfile(activeTarget)
+        }
+        val paint = Paint().apply {
+            colorFilter = ColorMatrixColorFilter(ColorMatrix(matrixFloats))
+        }
+        textureView.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
+    }
+
     LaunchedEffect(activeOption) {
         val clampedEv = evStops.coerceIn(
             activeOption.minEvStops.coerceAtMost(-0.5f),
@@ -248,6 +269,8 @@ fun LockedIspCameraScreen(
         if (!activeOption.hasFlash && flashMode != CameraFlashMode.OFF) {
             flashMode = CameraFlashMode.OFF
         }
+        aeAwbLocked = false
+        cameraController.setAeAwbLock(false)
         cameraController.setEvStops(clampedEv)
         cameraController.setFlashMode(if (activeOption.hasFlash) flashMode else CameraFlashMode.OFF)
         cameraController.bindLensOption(activeOption)
@@ -268,7 +291,6 @@ fun LockedIspCameraScreen(
         }
     }
 
-    // Wire rangefinder tap-to-focus & AE metering on TextureView
     DisposableEffect(textureView, cameraController) {
         textureView.setOnTouchListener { view, event ->
             if (event.action == MotionEvent.ACTION_UP) {
@@ -295,11 +317,11 @@ fun LockedIspCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Top Rangefinder HUD Bar: Optical Telemetry + Flash + Aspect Ratio
+        // Top Rangefinder HUD Bar: Optical Telemetry + AE/AWB Lock + Flash + Aspect Ratio
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -309,9 +331,10 @@ fun LockedIspCameraScreen(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .clickable { onToggleCalibrationMode() }
+                    .testTag("camera_toggle_calibration_btn")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -326,7 +349,7 @@ fun LockedIspCameraScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = if (isCalibrationMode) {
-                            "CALIB • ${activeOption.opticalHudBadge}"
+                            "CALIB AKTIF (KETUK KELUAR)"
                         } else {
                             "${activeOption.opticalHudBadge} • DNA ${internalSourceDna?.maturityScore ?: 25}%"
                         },
@@ -338,9 +361,51 @@ fun LockedIspCameraScreen(
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Rangefinder AE/AWB Lock Pill
+                Surface(
+                    color = if (aeAwbLocked) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 32.dp)
+                        .clickable {
+                            val next = !aeAwbLocked
+                            aeAwbLocked = next
+                            cameraController.setAeAwbLock(next)
+                            localLensNotice = if (next) {
+                                "AE/AWB Terkunci (Eksposur & White Balance stabil)"
+                            } else {
+                                "AE/AWB Otomatis aktif kembali"
+                            }
+                        }
+                        .testTag("camera_ae_awb_lock_btn")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = if (aeAwbLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                            contentDescription = "Kunci AE/AWB",
+                            tint = if (aeAwbLocked) MaterialTheme.colorScheme.secondary else Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = if (aeAwbLocked) "AE-L" else "AUTO",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (aeAwbLocked) MaterialTheme.colorScheme.secondary else Color.White
+                        )
+                    }
+                }
+
                 if (activeOption.hasFlash) {
                     Surface(
                         color = if (flashMode != CameraFlashMode.OFF) {
@@ -350,7 +415,7 @@ fun LockedIspCameraScreen(
                         },
                         shape = RoundedCornerShape(6.dp),
                         modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 32.dp)
+                            .defaultMinSize(minWidth = 44.dp, minHeight = 32.dp)
                             .clickable {
                                 val next = flashMode.next()
                                 flashMode = next
@@ -359,7 +424,7 @@ fun LockedIspCameraScreen(
                             .testTag("camera_flash_toggle_btn")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -375,9 +440,9 @@ fun LockedIspCameraScreen(
                                 } else {
                                     Color.White
                                 },
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
                                 text = flashMode.label,
                                 style = MaterialTheme.typography.labelSmall,
@@ -401,7 +466,7 @@ fun LockedIspCameraScreen(
                             text = mode.label.substringBefore(" "),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp)
                         )
                     }
                 }
@@ -418,22 +483,6 @@ fun LockedIspCameraScreen(
             AndroidView(
                 factory = { textureView },
                 modifier = Modifier.fillMaxSize()
-            )
-
-            val previewTint = remember(activeTarget?.id) {
-                when {
-                    activeTarget == null -> Color.Transparent
-                    activeTarget.isMonochrome -> Color(0x55121214)
-                    activeTarget.id.contains("classic_neg") -> Color(0x1E224A44)
-                    activeTarget.id.contains("positive") -> Color(0x1C3A2212)
-                    activeTarget.id.contains("leica") -> Color(0x161B2832)
-                    else -> Color(0x1228241C)
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(previewTint)
             )
 
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -457,17 +506,17 @@ fun LockedIspCameraScreen(
                 }
                 val left = (w - boxW) / 2f
                 val top = (h - boxH) / 2f
+                val maskColor = Color.Black.copy(alpha = 0.48f)
 
-                drawRect(
-                    color = Color.Black.copy(alpha = 0.42f),
-                    topLeft = Offset(0f, 0f),
-                    size = Size(w, top)
-                )
-                drawRect(
-                    color = Color.Black.copy(alpha = 0.42f),
-                    topLeft = Offset(0f, top + boxH),
-                    size = Size(w, h - (top + boxH))
-                )
+                // Complete 4-sided optical rangefinder letterbox + pillarbox mask
+                if (top > 0.5f) {
+                    drawRect(color = maskColor, topLeft = Offset(0f, 0f), size = Size(w, top))
+                    drawRect(color = maskColor, topLeft = Offset(0f, top + boxH), size = Size(w, (h - (top + boxH)).coerceAtLeast(0f)))
+                }
+                if (left > 0.5f) {
+                    drawRect(color = maskColor, topLeft = Offset(0f, top), size = Size(left, boxH))
+                    drawRect(color = maskColor, topLeft = Offset(left + boxW, top), size = Size((w - (left + boxW)).coerceAtLeast(0f), boxH))
+                }
 
                 drawRect(
                     color = Color.White.copy(alpha = 0.72f),
@@ -498,7 +547,6 @@ fun LockedIspCameraScreen(
                 }
             }
 
-            // Bottom Viewfinder Stack: EV Compensation Dial + Optical Lens Switcher (0.6x / 1x / 2x)
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -708,6 +756,8 @@ fun LockedIspCameraScreen(
                     onClick = {
                         selectedLensKey = "1x"
                         evStops = 0f
+                        aeAwbLocked = false
+                        cameraController.setAeAwbLock(false)
                         lensFacing = if (lensFacing == DirectCamera2Math.FACING_BACK) {
                             DirectCamera2Math.FACING_FRONT
                         } else {

@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PersonalTasteEntity::class,
         SavedEditEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class GColorLabDatabase : RoomDatabase() {
@@ -35,12 +35,31 @@ abstract class GColorLabDatabase : RoomDatabase() {
                 db.execSQL(
                     "ALTER TABLE source_sensor_dna ADD COLUMN skinBiasDeltaChroma REAL NOT NULL DEFAULT 0.0"
                 )
-                // Upgrade untouched legacy placeholder skin hue center (25-26°) to Oklab skin corridor center (52°)
                 db.execSQL(
                     "UPDATE source_sensor_dna SET skinHueCenterDeg = 52.0 WHERE sampleCount = 0 AND skinHueCenterDeg BETWEEN 24.0 AND 28.0"
                 )
                 db.execSQL(
                     "ALTER TABLE target_camera_dna ADD COLUMN regularizationLambda REAL NOT NULL DEFAULT 0.38"
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE target_camera_dna ADD COLUMN savedOpticalFrameStamp INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE target_camera_dna ADD COLUMN savedApplySignatureTaste INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE saved_edits ADD COLUMN sourceInputUri TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "ALTER TABLE saved_edits ADD COLUMN targetProfileId TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    "ALTER TABLE saved_edits ADD COLUMN slidersJson TEXT NOT NULL DEFAULT ''"
                 )
             }
         }
@@ -55,7 +74,7 @@ abstract class GColorLabDatabase : RoomDatabase() {
                     GColorLabDatabase::class.java,
                     "gcolorlab_optical_vault.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }

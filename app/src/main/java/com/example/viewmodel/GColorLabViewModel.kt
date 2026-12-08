@@ -30,6 +30,7 @@ import com.example.engine.CubeLutExporter
 import com.example.engine.DeviceCapabilities
 import com.example.engine.DeviceCapabilityResolver
 import com.example.engine.IndexedSampleTelemetry
+import com.example.engine.MediaPickerLimitHelper
 import com.example.engine.OklabAndStatsAnalyzer
 import com.example.engine.PanoramaCarouselExporter
 import com.example.engine.SixStageOpticalEngine
@@ -40,6 +41,7 @@ import com.example.model.ExifInspectionResult
 import com.example.model.ExportJpegQuality
 import com.example.model.ImageOpticalStats
 import com.example.model.LightingBucket
+import com.example.model.LutExportMode
 import com.example.model.SensorTextureType
 import com.example.model.SubLensCategory
 import com.google.firebase.ai.type.QuotaExceededException
@@ -111,14 +113,16 @@ data class EditorState(
     val sessionQueueUris: List<Uri> = emptyList(),
     val activeQueueIndex: Int = 0,
     val originalPreviewBitmap: Bitmap? = null,
+    val comparisonOriginalBitmap: Bitmap? = null,
     val dragPreviewBitmap: Bitmap? = null,
     val renderedPreviewBitmap: Bitmap? = null,
+    val editorAspectCrop: CameraAspectMode? = null,
     val isRenderingPreview: Boolean = false,
     val isSliderDragging: Boolean = false,
     val exifInfo: ExifInspectionResult? = null,
     val isExactSourceMatch: Boolean = true,
     val sliders: EditSliders = EditSliders(),
-    val splitFraction: Float = 1.0f, // 1.0 = full after, 0.5 = 50/50 split
+    val splitFraction: Float = 1.0f,
     val showBeforeAfterSplit: Boolean = false,
     val histR: IntArray = IntArray(64),
     val histG: IntArray = IntArray(64),
@@ -155,6 +159,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
         private const val EXPORT_PREFS_NAME = "gcolorlab_export_prefs"
         private const val PREF_KEY_JPEG_QUALITY = "jpeg_quality"
+        private const val PREF_KEY_LUT_MODE = "lut_export_mode"
 
         fun computeDownscaledDimensions(srcW: Int, srcH: Int, maxEdgePx: Int): Pair<Int, Int> {
             val safeW = srcW.coerceAtLeast(1)
@@ -173,12 +178,27 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
             iso >= 140 -> LightingBucket.OVERCAST_SHADE
             else -> LightingBucket.DAYLIGHT
         }
+
+        fun buildDefaultSlidersForTarget(target: TargetCameraDnaEntity): EditSliders {
+            return EditSliders(
+                intensity = if (target.isCustomRecipe) target.savedSliderIntensity else 1.0f,
+                opticalPopDeDigitalize = target.midFreqPopBoost,
+                skinToneLock = target.skinProtectionDefault,
+                microTextureGrain = target.defaultGrain,
+                emulsionHalation = target.redHalationStrength,
+                warmthBias = if (target.isCustomRecipe) target.savedSliderWarmth else 0f,
+                lensFalloff = target.preCurveCos4Vignette,
+                isMonochromeOverride = target.isMonochrome,
+                opticalFrameStamp = if (target.isCustomRecipe) target.savedOpticalFrameStamp else false,
+                applySignatureTaste = if (target.isCustomRecipe) target.savedApplySignatureTaste else false
+            )
+        }
     }
 
     private val database = GColorLabDatabase.getInstance(application)
     private val repository = GColorLabRepository(database.dao())
     private val aiEndpointManager = AiModelEndpointManager(application)
-    private val aiService = OpticalAiService { aiEndpointManager.configState.value }
+    private val aiService = OpticalAiService(endpointProvider = { aiEndpointManager.configState.value })
     private val exportPrefs = application.getSharedPreferences(EXPORT_PREFS_NAME, Context.MODE_PRIVATE)
 
     val aiEndpointConfig: StateFlow<AiEndpointConfigState> = aiEndpointManager.configState
@@ -189,6 +209,13 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
     )
     val exportJpegQuality: StateFlow<ExportJpegQuality> = _exportJpegQuality.asStateFlow()
+
+    private val _lutExportMode = MutableStateFlow(
+        runCatching {
+            LutExportMode.valueOf(exportPrefs.getString(PREF_KEY_LUT_MODE, LutExportMode.PURE_TARGET_D65.name).orEmpty())
+        }.getOrDefault(LutExportMode.PURE_TARGET_D65)
+    )
+    val lutExportMode: StateFlow<LutExportMode> = _lutExportMode.asStateFlow()
 
     val sourceProfiles: StateFlow<List<SourceSensorDnaEntity>> = repository.sourceProfiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -226,7 +253,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     private val _calibrationState = MutableStateFlow<CalibrationUiState>(CalibrationUiState.Idle)
     val calibrationState: StateFlow<CalibrationUiState> = _calibrationState.asStateFlow()
 
-    // Live Camera state
     private val _cameraAspectMode = MutableStateFlow(CameraAspectMode.CLASSIC_3_2)
     val cameraAspectMode: StateFlow<CameraAspectMode> = _cameraAspectMode.asStateFlow()
 
@@ -239,7 +265,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     private val _cameraFeedback = MutableStateFlow<String?>(null)
     val cameraFeedback: StateFlow<String?> = _cameraFeedback.asStateFlow()
 
-    // Darkroom Editor state
     private val _editorState = MutableStateFlow(EditorState())
     val editorState: StateFlow<EditorState> = _editorState.asStateFlow()
 
@@ -253,8 +278,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     private var batchExportJob: Job? = null
 
     init {
-        // Persistent Dual-Resolution collectLatest + Single-Flight Mutex Preview Worker:
-        // Strictly guarantees at most 1 active preview render coroutine in RAM at any instant.
         viewModelScope.launch(Dispatchers.Default) {
             previewTriggerFlow.filterNotNull().collectLatest { trigger ->
                 when (trigger.mode) {
@@ -289,16 +312,16 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
             val defaultSrc = sources.firstOrNull { it.isActiveDefault } ?: sources.firstOrNull()
             _selectedSourceId.value = defaultSrc?.id
 
-            // Prepare a rich 1600px sharp optical reference test card + 840px drag proxy
             val sampleBmp = createOpticalTestReferenceScene()
             val dragBmp = createDragPreviewBitmap(sampleBmp, DRAG_PREVIEW_MAX_EDGE_PX)
             _editorState.update {
                 it.copy(
                     originalPreviewBitmap = sampleBmp,
+                    comparisonOriginalBitmap = sampleBmp,
                     dragPreviewBitmap = dragBmp,
                     exifInfo = ExifInspectionResult(
-                        make = android.os.Build.MANUFACTURER.replaceFirstChar { c -> c.uppercase() },
-                        model = android.os.Build.MODEL,
+                        make = "G-ColorLab",
+                        model = "Optical Reference Card",
                         software = "G-ColorLab Sample Optical Card",
                         exifSignatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
                         displaySourceLabel = "Kartu Uji Optik G-ColorLab",
@@ -340,11 +363,30 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     fun openCameraForInternalCalibration() {
         _cameraCalibrationMode.value = true
         _currentTab.value = AppTab.LIVE_CAMERA
-        _cameraFeedback.value = "Mode Kalibrasi Internal: Jepret objek sekitar untuk memperkaya DNA 1-Pipeline."
+        _cameraFeedback.value = "Mode Kalibrasi Internal aktif: Jepret objek sekitar untuk memperkaya DNA 1-Pipeline."
+    }
+
+    fun toggleCameraCalibrationMode() {
+        setCameraCalibrationMode(!_cameraCalibrationMode.value)
+    }
+
+    fun setCameraCalibrationMode(enabled: Boolean) {
+        _cameraCalibrationMode.value = enabled
+        _currentTab.value = AppTab.LIVE_CAMERA
+        _cameraFeedback.value = if (enabled) {
+            "Mode Kalibrasi Internal aktif: Jepret objek sekitar untuk memperkaya DNA 1-Pipeline."
+        } else {
+            "Mode Pemotretan Normal aktif: Jepretan langsung diproses ke Galeri."
+        }
     }
 
     fun setCameraAspect(mode: CameraAspectMode) {
         _cameraAspectMode.value = mode
+    }
+
+    fun setEditorAspectCrop(mode: CameraAspectMode?) {
+        _editorState.update { it.copy(editorAspectCrop = mode, showGenerativeOutput = false) }
+        schedulePreviewRender(immediate = true)
     }
 
     fun clearVaultMessage() {
@@ -393,6 +435,11 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         exportPrefs.edit().putInt(PREF_KEY_JPEG_QUALITY, quality.quality).apply()
     }
 
+    fun setLutExportMode(mode: LutExportMode) {
+        _lutExportMode.value = mode
+        exportPrefs.edit().putString(PREF_KEY_LUT_MODE, mode.name).apply()
+    }
+
     fun clearEditorBanner() {
         _editorState.update { it.copy(statusBanner = null, sceneAiError = null) }
     }
@@ -412,19 +459,27 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
         _editorState.update { state ->
             state.copy(
-                sliders = state.sliders.copy(
-                    intensity = if (target.isCustomRecipe) target.savedSliderIntensity else 1.0f,
-                    opticalPopDeDigitalize = target.midFreqPopBoost,
-                    skinToneLock = target.skinProtectionDefault,
-                    microTextureGrain = target.defaultGrain,
-                    emulsionHalation = target.redHalationStrength,
-                    warmthBias = if (target.isCustomRecipe) target.savedSliderWarmth else 0f,
-                    lensFalloff = target.preCurveCos4Vignette,
-                    isMonochromeOverride = target.isMonochrome
-                ),
+                sliders = buildDefaultSlidersForTarget(target),
                 showGenerativeOutput = false,
                 sceneAiNote = null,
                 sceneAiError = null
+            )
+        }
+        schedulePreviewRender(immediate = true)
+    }
+
+    fun resetCurrentSlidersToProfileDefault() {
+        val activeId = _selectedTargetId.value
+        val tgtList = targetProfiles.value
+        val target = tgtList.firstOrNull { it.id == activeId }
+            ?: CuratedCameraProfiles.findBuiltInTargetById(activeId)
+            ?: CuratedCameraProfiles.builtInTargetProfiles().first()
+        _editorState.update { state ->
+            state.copy(
+                sliders = buildDefaultSlidersForTarget(target),
+                isSliderDragging = false,
+                showGenerativeOutput = false,
+                statusBanner = "Konsol optik dikembalikan ke kalibrasi default '${target.name}'."
             )
         }
         schedulePreviewRender(immediate = true)
@@ -485,9 +540,10 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun loadPhotosIntoEditor(uris: List<Uri>, openEditorTab: Boolean = true) {
         if (uris.isEmpty()) return
-        val queue = if (uris.size > 1) uris else emptyList()
+        val capped = uris.take(MediaPickerLimitHelper.DEFAULT_BATCH_MAX_ITEMS)
+        val queue = if (capped.size > 1) capped else emptyList()
         loadSingleUriIntoEditorInternal(
-            uri = uris.first(),
+            uri = capped.first(),
             sessionQueue = queue,
             queueIndex = 0,
             openEditorTab = openEditorTab
@@ -503,6 +559,60 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    fun appendPhotosToEditorQueue(newUris: List<Uri>) {
+        if (newUris.isEmpty()) return
+        val state = _editorState.value
+        val existingBase = when {
+            state.sessionQueueUris.isNotEmpty() -> state.sessionQueueUris
+            state.sourceUri != null -> listOf(state.sourceUri)
+            else -> emptyList()
+        }
+        val merged = (existingBase + newUris).distinct().take(MediaPickerLimitHelper.DEFAULT_BATCH_MAX_ITEMS)
+        if (merged.isEmpty()) return
+        if (state.sourceUri == null) {
+            loadPhotosIntoEditor(merged, openEditorTab = false)
+            return
+        }
+        val newActiveIdx = merged.indexOf(state.sourceUri).coerceAtLeast(0)
+        _editorState.update {
+            it.copy(
+                sessionQueueUris = if (merged.size > 1) merged else emptyList(),
+                activeQueueIndex = newActiveIdx,
+                statusBanner = "Antrean batch diperbarui: ${merged.size} foto siap diproses."
+            )
+        }
+    }
+
+    fun removeQueuePhotoAt(index: Int) {
+        val state = _editorState.value
+        val queue = state.sessionQueueUris
+        if (index !in queue.indices || state.isBatchExporting) return
+        val updatedQueue = queue.toMutableList().also { it.removeAt(index) }
+        if (updatedQueue.isEmpty()) return
+        val nextQueueForState = if (updatedQueue.size > 1) updatedQueue else emptyList()
+        if (index == state.activeQueueIndex) {
+            val nextIdx = index.coerceAtMost(updatedQueue.lastIndex)
+            loadSingleUriIntoEditorInternal(
+                uri = updatedQueue[nextIdx],
+                sessionQueue = nextQueueForState,
+                queueIndex = if (nextQueueForState.isEmpty()) 0 else nextIdx,
+                openEditorTab = false
+            )
+        } else {
+            val adjustedActive = if (index < state.activeQueueIndex) {
+                (state.activeQueueIndex - 1).coerceAtLeast(0)
+            } else {
+                state.activeQueueIndex
+            }
+            _editorState.update {
+                it.copy(
+                    sessionQueueUris = nextQueueForState,
+                    activeQueueIndex = if (nextQueueForState.isEmpty()) 0 else adjustedActive
+                )
+            }
+        }
+    }
+
     fun selectQueuePhoto(index: Int) {
         val queue = _editorState.value.sessionQueueUris
         if (index !in queue.indices) return
@@ -515,11 +625,69 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    /**
+     * Re-opens an exported photo session non-destructively from Studio Hub:
+     * restores the original ungraded `sourceInputUri`, target camera profile, and exact `EditSliders`
+     * so users never accidentally double-grade an already-baked/framed export JPEG.
+     */
+    fun reopenSavedEditSession(entry: SavedEditEntity) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val allTargets = targetProfiles.value.ifEmpty { database.dao().getAllTargetProfilesOnce() }
+            val matchedTarget = allTargets.firstOrNull { it.id == entry.targetProfileId }
+                ?: allTargets.firstOrNull { it.name == entry.targetProfileName }
+            val restoredSliders = EditSliders.fromJsonOrNull(entry.slidersJson)
+
+            val rawSourceUri = entry.sourceInputUri.takeIf { it.isNotBlank() }
+                ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val canReadOriginal = rawSourceUri != null && runCatching {
+                ctx.contentResolver.openInputStream(rawSourceUri)?.use { true } ?: false
+            }.getOrDefault(false)
+
+            if (canReadOriginal) {
+                if (matchedTarget != null) {
+                    _selectedTargetId.value = matchedTarget.id
+                    runCatching { CameraBrandSystem.valueOf(matchedTarget.brandSystem) }.getOrNull()?.let {
+                        _selectedBrandFilter.value = it
+                    }
+                }
+                loadSingleUriIntoEditorInternal(
+                    uri = rawSourceUri,
+                    sessionQueue = emptyList(),
+                    queueIndex = 0,
+                    openEditorTab = true,
+                    overrideSliders = restoredSliders ?: matchedTarget?.let { buildDefaultSlidersForTarget(it) },
+                    overrideBanner = "Sesi non-destruktif '${entry.targetProfileName}' dipulihkan dari foto sumber asli!"
+                )
+            } else {
+                // Fallback for direct camera shots or moved originals: open output at 0% intensity (view-only, zero double-grade!)
+                val outUri = runCatching { Uri.parse(entry.outputUri) }.getOrNull()
+                val canReadOut = outUri != null && runCatching {
+                    ctx.contentResolver.openInputStream(outUri)?.use { true } ?: false
+                }.getOrDefault(false)
+                if (canReadOut) {
+                    loadSingleUriIntoEditorInternal(
+                        uri = outUri,
+                        sessionQueue = emptyList(),
+                        queueIndex = 0,
+                        openEditorTab = true,
+                        overrideSliders = EditSliders(intensity = 0f, opticalFrameStamp = false),
+                        overrideBanner = "Menampilkan hasil jadi '${entry.targetProfileName}' (Intensitas disetel 0% agar tidak ter-grade ganda)."
+                    )
+                } else {
+                    _vaultMessage.value = "Berkas foto riwayat sudah dipindahkan atau dihapus dari penyimpanan perangkat."
+                }
+            }
+        }
+    }
+
     private fun loadSingleUriIntoEditorInternal(
         uri: Uri,
         sessionQueue: List<Uri>,
         queueIndex: Int,
-        openEditorTab: Boolean
+        openEditorTab: Boolean,
+        overrideSliders: EditSliders? = null,
+        overrideBanner: String? = null
     ) {
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
@@ -549,7 +717,9 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     sessionQueueUris = sessionQueue,
                     activeQueueIndex = queueIndex,
                     originalPreviewBitmap = sharpBmp,
+                    comparisonOriginalBitmap = sharpBmp,
                     dragPreviewBitmap = dragBmp,
+                    sliders = overrideSliders ?: state.sliders,
                     isSliderDragging = false,
                     exifInfo = exif,
                     isExactSourceMatch = isExact,
@@ -557,7 +727,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     showGenerativeOutput = false,
                     sceneAiNote = null,
                     sceneAiError = null,
-                    statusBanner = if (isExact) {
+                    statusBanner = overrideBanner ?: if (isExact) {
                         "EXIF Cocok: ${matchedSource.profileName} • ${exif.subLens.shortTag} (${caps.computeTier.badgeLabel})$queueBadge"
                     } else {
                         "Sumber terdeteksi: ${exif.displaySourceLabel} (${exif.subLens.shortTag})$queueBadge. Kalibrasi di DNA Lab untuk presisi penuh."
@@ -611,8 +781,10 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
         _editorState.update { it.copy(isRenderingPreview = true) }
         try {
-            val sliders = _editorState.value.sliders
-            val exif = _editorState.value.exifInfo
+            val latestState = _editorState.value
+            val sliders = latestState.sliders
+            val exif = latestState.exifInfo
+            val aspectCrop = latestState.editorAspectCrop
             val taste = personalTaste.value
 
             val outBmp = SixStageOpticalEngine.processBitmap(
@@ -622,14 +794,24 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 sliders = sliders,
                 exifInfo = exif,
                 personalTaste = taste,
+                aspectCrop = aspectCrop,
                 includeExhibitionFrame = sliders.opticalFrameStamp,
                 capabilities = caps
+            )
+            val compBeforeBmp = SixStageOpticalEngine.prepareComparisonBeforeBitmap(
+                input = inputBmp,
+                targetDna = tgt,
+                exifInfo = exif,
+                aspectCrop = aspectCrop,
+                includeExhibitionFrame = sliders.opticalFrameStamp,
+                preferDisplayP3 = caps.supportsWideColorGamutP3
             )
             val (hr, hg, hb) = OklabAndStatsAnalyzer.computeFastRgbHistogram(outBmp)
 
             _editorState.update {
                 it.copy(
                     renderedPreviewBitmap = outBmp,
+                    comparisonOriginalBitmap = compBeforeBmp,
                     isRenderingPreview = false,
                     histR = hr,
                     histG = hg,
@@ -643,10 +825,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Refines 2x In-Sensor Crop vs Optical Telephoto classification within a multi-photo batch
-     * when a 1x MAIN_WIDE baseline photo from the exact same camera is present.
-     */
     private fun refineBatchSubLensClassification(
         items: List<Pair<Uri, ExifInspectionResult>>
     ): List<Pair<Uri, ExifInspectionResult>> {
@@ -679,7 +857,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         _calibrationState.value = CalibrationUiState.Idle
     }
 
-    // --- High-Volume Multi-Select Batch Grouping & Anti-OOM Streaming Calibration (20-50 Photos) ---
     fun inspectGallerySamplesForSourceDna(uris: List<Uri>) {
         if (uris.isEmpty()) return
         val ctx = getApplication<Application>()
@@ -801,7 +978,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 ""
             }
 
-            // 1. Sequential Subsampled Streaming Decode (1 Bitmap in RAM at a time -> Analyze -> Immediately Recycle)
             data class StreamedSourceSample(
                 val uri: Uri,
                 val exif: ExifInspectionResult,
@@ -847,7 +1023,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 continue
             }
 
-            // 2. Stratified Representative Medoid Selection (<= 6 photos + 100% N-photo aggregated telemetry)
             val existingCount = withContext(Dispatchers.IO) {
                 val ex = if (group.isInternalPipeline) {
                     database.dao().findInternalCameraProfile()
@@ -878,7 +1053,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 totalCount = grandTotalPhotos
             )
 
-            // Decode ONLY the <= 6 selected medoids at 640px right before AI inference and recycle immediately
             val medoidBitmaps = mutableListOf<Bitmap>()
             val aiDistilled = try {
                 withContext(Dispatchers.IO) {
@@ -947,7 +1121,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         schedulePreviewRender(immediate = true)
     }
 
-    // --- Target Camera Reference Lab (Scene-Normalized Streaming Learning for 1-50 Reference Photos) ---
     fun calibrateTargetCameraReferences(
         uris: List<Uri>,
         brand: CameraBrandSystem,
@@ -960,16 +1133,21 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         calibrationJob = viewModelScope.launch {
             val totalRefs = uris.size
             _calibrationState.value = CalibrationUiState.Running(
-                stepMessage = "Memulai ekstraksi Oklab ter-regularisasi (0 / $totalRefs foto ${brand.displayName})...",
+                stepMessage = "Memeriksa higienitas & mengekstrak Oklab ter-regularisasi (0 / $totalRefs foto ${brand.displayName})...",
                 processedCount = 0,
                 totalCount = totalRefs
             )
             try {
-                // 1. Sequential Subsampled Streaming Decode (Zero OOM for 20-50 reference photos)
+                var skippedSelfGraded = 0
                 val analyzedPairs = withContext(Dispatchers.Default) {
                     val list = ArrayList<Pair<Uri, ImageOpticalStats>>(totalRefs)
                     uris.forEachIndexed { idx, uri ->
                         ensureActive()
+                        val exif = ExifAndVaultManager.inspectUri(ctx, uri)
+                        if (!GColorLabRepository.validateTargetReferenceSample(exif)) {
+                            skippedSelfGraded++
+                            return@forEachIndexed
+                        }
                         _calibrationState.value = CalibrationUiState.Running(
                             stepMessage = "Menganalisis referensi ${idx + 1} / $totalRefs • Oklab & Cross-Talk 12-Pita (${brand.displayName})...",
                             processedCount = idx + 1,
@@ -990,7 +1168,12 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 if (analyzedPairs.isEmpty()) {
-                    _calibrationState.value = CalibrationUiState.Error("Tidak dapat membaca foto referensi.")
+                    val errMsg = if (skippedSelfGraded > 0) {
+                        "Semua sampel referensi ditolak ($skippedSelfGraded berkas merupakan hasil ekspor G-ColorLab sendiri). Gunakan foto asli dari kamera/film referensi."
+                    } else {
+                        "Tidak dapat membaca foto referensi."
+                    }
+                    _calibrationState.value = CalibrationUiState.Error(errMsg)
                     return@launch
                 }
 
@@ -1007,7 +1190,10 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 )
 
                 val medoidBmps = mutableListOf<Bitmap>()
-                var aiWarn: String? = null
+                val warnings = mutableListOf<String>()
+                if (skippedSelfGraded > 0) {
+                    warnings.add("Filter Higienitas Target menolak $skippedSelfGraded foto hasil ekspor G-ColorLab.")
+                }
                 val aiTarget = try {
                     withContext(Dispatchers.IO) {
                         for (medoidIdx in batchSummary.selectedMedoidIndices) {
@@ -1028,7 +1214,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Target AI distillation warning", e)
-                    aiWarn = "Analisis AI dilewati (${e.localizedMessage ?: "gangguan jaringan"}); ekstraksi matriks Oklab 12-pita dari ${statsList.size} foto berhasil disimpan."
+                    warnings.add("Analisis AI dilewati (${e.localizedMessage ?: "gangguan jaringan"}); ekstraksi matriks Oklab 12-pita dari ${statsList.size} foto berhasil disimpan.")
                     null
                 } finally {
                     medoidBmps.forEach { if (!it.isRecycled) it.recycle() }
@@ -1044,10 +1230,14 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
 
+                val minL = statsList.minOf { it.oklabMeanL }
+                val maxL = statsList.maxOf { it.oklabMeanL }
+                val spreadTag = String.format(Locale.US, "Rentang Luminansi %.2f–%.2f", minL, maxL)
+
                 selectTargetProfile(savedTarget)
                 _calibrationState.value = CalibrationUiState.Success(
-                    message = "Target DNA '${savedTarget.name}' siap digunakan (${savedTarget.referenceSampleCount} sampel referensi kumulatif)!",
-                    aiWarning = aiWarn
+                    message = "Target DNA '${savedTarget.name}' siap digunakan (${savedTarget.referenceSampleCount} sampel referensi kumulatif • $spreadTag)!",
+                    aiWarning = warnings.joinToString(" | ").ifBlank { null }
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1058,7 +1248,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Live Locked-ISP Camera Capture (Direct 1-Pipeline Processing or Internal Calibration) ---
     fun handleLockedCameraCapture(
         rawCapturedBitmap: Bitmap,
         lensMeta: CapturedLensMetadata
@@ -1074,8 +1263,8 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 val subLens = lensMeta.subLensCategory
                 val safeIso = lensMeta.iso.coerceIn(25, 25600)
                 val exif = ExifInspectionResult(
-                    make = android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() },
-                    model = android.os.Build.MODEL,
+                    make = (android.os.Build.MANUFACTURER ?: "Android").replaceFirstChar { it.uppercase() },
+                    model = android.os.Build.MODEL ?: "Device",
                     software = "G-ColorLab Locked-ISP",
                     exifSignatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
                     displaySourceLabel = "Kamera Internal G-ColorLab",
@@ -1125,7 +1314,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     val updated = withContext(Dispatchers.IO) {
                         val p = repository.mergeSourceCalibrationBatch(
                             signatureKey = CuratedCameraProfiles.INTERNAL_PIPELINE_KEY,
-                            displayLabel = "Kamera Internal G-ColorLab (${exif.model})",
+                            displayLabel = "Kamera Internal G-ColorLab",
                             isInternalPipeline = true,
                             sampleStats = listOf(exif to stats),
                             aiResult = aiRes
@@ -1168,7 +1357,14 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                             jpegQuality = jpegQualityInt
                         )
                         if (u != null) {
-                            repository.recordUserTasteAndHistory(u.toString(), src, tgt, exif, sliders)
+                            repository.recordUserTasteAndHistory(
+                                outputUri = u.toString(),
+                                sourceProfile = src,
+                                targetProfile = tgt,
+                                exifInfo = exif,
+                                sliders = sliders,
+                                sourceInputUri = ""
+                            )
                         }
                         u
                     }
@@ -1178,7 +1374,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
 
                     if (outUri != null) {
                         _cameraFeedback.value = "Tersimpan (${tgt.name} • ${lensMeta.focal35mm}mm ${lensMeta.zoomLabel} • ${aspect.label} • JPEG ${jpegQualityInt}%)!"
-                        loadPhotoIntoEditor(outUri, openEditorTab = false)
                     } else {
                         _cameraFeedback.value = "Gagal menyimpan foto ke Galeri."
                     }
@@ -1192,7 +1387,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- Darkroom AI Scene Auto-Match, Generative Film Render, Custom Recipe & Master Full-Res Export ---
     fun runSceneAwareAiAutoMatch() {
         val orig = _editorState.value.originalPreviewBitmap ?: return
         val src = sourceProfiles.value.firstOrNull { it.id == _selectedSourceId.value }
@@ -1230,7 +1424,9 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun runGenerativeOpticalFilmRender(extraHint: String = "") {
-        val baseInput = _editorState.value.renderedPreviewBitmap ?: _editorState.value.originalPreviewBitmap ?: return
+        val state = _editorState.value
+        // Always feed unframed optical image to Gemini so white exhibition borders aren't hallucinated or doubled
+        val orig = state.originalPreviewBitmap ?: return
         val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
             ?: CuratedCameraProfiles.builtInTargetProfiles().first()
 
@@ -1242,7 +1438,12 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
             try {
-                val genBmp = aiService.renderGenerativeOpticalFilm(baseInput, tgt, extraHint)
+                val cleanBase = state.editorAspectCrop?.let { SixStageOpticalEngine.cropToAspect(orig, it) } ?: orig
+                val genBmp = try {
+                    aiService.renderGenerativeOpticalFilm(cleanBase, tgt, extraHint)
+                } finally {
+                    if (cleanBase !== orig && !cleanBase.isRecycled) cleanBase.recycle()
+                }
                 _editorState.update {
                     it.copy(
                         generativeState = GenerativeFilmUiState.Success(genBmp),
@@ -1264,7 +1465,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                 _editorState.update {
                     it.copy(
                         generativeState = GenerativeFilmUiState.Error(
-                            "Batas kuota gambar generatif tercapai (memerlukan paket Blaze Firebase). Engine 6-Lapis tetap aktif 100%."
+                            "Batas kuota gambar generatif tercapai. Engine 6-Lapis tetap aktif 100%."
                         ),
                         showGenerativeOutput = false
                     )
@@ -1292,7 +1493,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
             val saved = repository.saveCustomUserRecipe(name, tgt, sliders)
             _selectedTargetId.value = saved.id
             _selectedBrandFilter.value = CameraBrandSystem.CUSTOM_USER
-            _editorState.update { it.copy(statusBanner = "Resep '${saved.name}' tersimpan permanen di perangkat!") }
+            _editorState.update { it.copy(statusBanner = "Resep '${saved.name}' (beserta opsi bingkai & taste) tersimpan permanen!") }
         }
     }
 
@@ -1309,14 +1510,24 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val caps = withContext(Dispatchers.Default) { resolveCapabilitiesSync() }
                 val maxExportEdge = caps.computeTier.maxExportEdgePx
-
                 val jpegQualityInt = _exportJpegQuality.value.quality
 
                 val (outUri, exportedDims) = withContext(Dispatchers.IO) {
                     val genState = state.generativeState
                     var createdMaster = false
                     val finalBmp = if (state.showGenerativeOutput && genState is GenerativeFilmUiState.Success) {
-                        genState.bitmap
+                        if (state.sliders.opticalFrameStamp) {
+                            createdMaster = true
+                            SixStageOpticalEngine.renderExhibitionOpticalFrame(
+                                photo = genState.bitmap,
+                                targetDna = tgt,
+                                exifInfo = state.exifInfo,
+                                preferDisplayP3 = caps.supportsWideColorGamutP3,
+                                recyclePhoto = false
+                            )
+                        } else {
+                            genState.bitmap
+                        }
                     } else {
                         val fullResInput = state.sourceUri?.let {
                             ExifAndVaultManager.loadOrientedBitmap(
@@ -1334,6 +1545,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                             sliders = state.sliders,
                             exifInfo = state.exifInfo,
                             personalTaste = personalTaste.value,
+                            aspectCrop = state.editorAspectCrop,
                             includeExhibitionFrame = state.sliders.opticalFrameStamp,
                             capabilities = caps
                         )
@@ -1363,7 +1575,8 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                             sourceProfile = src,
                             targetProfile = tgt,
                             exifInfo = state.exifInfo,
-                            sliders = state.sliders
+                            sliders = state.sliders,
+                            sourceInputUri = state.sourceUri?.toString().orEmpty()
                         )
                     }
                     savedUri to dimsLabel
@@ -1401,11 +1614,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Sequential Anti-OOM Master Batch Export for the active Session Filmstrip Queue (up to 50 photos).
-     * Processes one full-resolution photo at a time, matching EXIF Source DNA per frame and recycling
-     * full-res bitmaps immediately before advancing to the next photo.
-     */
     fun exportBatchQueueToGallery() {
         val ctx = getApplication<Application>()
         val stateSnapshot = _editorState.value
@@ -1415,6 +1623,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
             ?: CuratedCameraProfiles.builtInTargetProfiles().first()
         val sliders = stateSnapshot.sliders
+        val aspectCrop = stateSnapshot.editorAspectCrop
 
         batchExportJob?.cancel()
         batchExportJob = viewModelScope.launch {
@@ -1454,6 +1663,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                                         sliders = sliders,
                                         exifInfo = itemExif,
                                         personalTaste = personalTaste.value,
+                                        aspectCrop = aspectCrop,
                                         includeExhibitionFrame = sliders.opticalFrameStamp,
                                         capabilities = caps
                                     )
@@ -1479,7 +1689,8 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                                         sourceProfile = matchedSrc,
                                         targetProfile = tgt,
                                         exifInfo = itemExif,
-                                        sliders = sliders
+                                        sliders = sliders,
+                                        sourceInputUri = uri.toString()
                                     )
                                 }
                             } finally {
@@ -1516,7 +1727,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // --- .gclab Portable Vault Export / Import via SAF ---
     fun exportGclabVaultToUri(uri: Uri) {
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
@@ -1537,7 +1747,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val maxBytes = 2 * 1024 * 1024 // 2 MB strict vault ceiling
+                val maxBytes = 2 * 1024 * 1024
                 val raw = ctx.contentResolver.openInputStream(uri)?.use { stream ->
                     val out = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(8192)
@@ -1575,6 +1785,7 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
     fun exportCubeLutToUri(uri: Uri) {
         val ctx = getApplication<Application>()
         val state = _editorState.value
+        val mode = _lutExportMode.value
         val src = sourceProfiles.value.firstOrNull { it.id == _selectedSourceId.value }
             ?: CuratedCameraProfiles.createInitialInternalSourceProfile()
         val tgt = targetProfiles.value.firstOrNull { it.id == _selectedTargetId.value }
@@ -1587,7 +1798,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                     val out = ctx.contentResolver.openOutputStream(uri)
                         ?: throw IllegalStateException("Tidak dapat membuka berkas tujuan .cube.")
                     out.use { stream ->
-                        // Neutral D65 white-point evaluation: exifInfo = null prevents active photo's ambient cast from baking into LUT
                         CubeLutExporter.writeCubeLutToStream(
                             outputStream = stream,
                             sourceDna = src,
@@ -1595,14 +1805,15 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                             sliders = state.sliders,
                             exifInfo = null,
                             personalTaste = personalTaste.value,
-                            gridSize = CubeLutExporter.DEFAULT_LUT_GRID_SIZE
+                            gridSize = CubeLutExporter.DEFAULT_LUT_GRID_SIZE,
+                            lutMode = mode
                         )
                     }
                 }
                 _editorState.update {
                     it.copy(
                         isExportingMaster = false,
-                        statusBanner = "3D LUT 33×33×33 (.cube • Referensi D65 Netral) untuk '${tgt.name}' berhasil disimpan!"
+                        statusBanner = "3D LUT 33×33×33 (.cube • ${mode.shortLabel}) untuk '${tgt.name}' berhasil disimpan!"
                     )
                 }
             } catch (e: CancellationException) {
@@ -1682,7 +1893,8 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
                                 sourceProfile = src,
                                 targetProfile = tgt,
                                 exifInfo = state.exifInfo,
-                                sliders = state.sliders
+                                sliders = state.sliders,
+                                sourceInputUri = state.sourceUri?.toString().orEmpty()
                             )
                         }
                         uris
@@ -1801,11 +2013,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Generates a rich optical color-science test scene (sky gradient, foliage, urban red brick,
-     * warm portrait skin sphere, tungsten street lamp highlight, and deep shadow steps)
-     * so users can experience 3D cross-talk, halation, skin lock, and MTF pop right away.
-     */
     private fun createOpticalTestReferenceScene(): Bitmap {
         val w = 1280
         val h = 854
@@ -1813,7 +2020,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         val canvas = Canvas(bmp)
         val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
-        // 1. Golden-hour to deep cyan dusk sky gradient
         p.shader = LinearGradient(
             0f, 0f, 0f, h * 0.62f,
             intArrayOf(Color.rgb(34, 88, 168), Color.rgb(92, 146, 204), Color.rgb(238, 196, 152)),
@@ -1822,26 +2028,22 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
         canvas.drawRect(0f, 0f, w.toFloat(), h * 0.62f, p)
 
-        // 2. Urban shadow architecture + foliage + warm brick blocks
         p.shader = null
         p.color = Color.rgb(26, 30, 36)
         canvas.drawRect(0f, h * 0.55f, w.toFloat(), h.toFloat(), p)
 
-        // Lush green foliage mass (tests Fujifilm Classic Neg / Leica foliage shift!)
         p.shader = RadialGradient(
             w * 0.22f, h * 0.64f, w * 0.24f,
             Color.rgb(62, 148, 68), Color.rgb(22, 64, 32), Shader.TileMode.CLAMP
         )
         canvas.drawCircle(w * 0.22f, h * 0.64f, w * 0.22f, p)
 
-        // Warm red/terracotta street facade (tests Ricoh Positive Film & Leica vermilion!)
         p.shader = LinearGradient(
             w * 0.66f, h * 0.32f, w.toFloat(), h * 0.88f,
             Color.rgb(198, 58, 46), Color.rgb(88, 26, 24), Shader.TileMode.CLAMP
         )
         canvas.drawRect(w * 0.68f, h * 0.34f, w * 0.96f, h * 0.88f, p)
 
-        // Warm tropical/natural skin-tone sphere in center-foreground (tests 3D Oklab Skin Ellipsoid!)
         p.shader = RadialGradient(
             w * 0.46f, h * 0.48f, w * 0.16f,
             intArrayOf(Color.rgb(236, 186, 154), Color.rgb(194, 134, 102), Color.rgb(98, 60, 44)),
@@ -1850,7 +2052,6 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
         canvas.drawCircle(w * 0.48f, h * 0.52f, w * 0.145f, p)
 
-        // Bright point streetlamp highlight (tests Specular Local-Contrast Halation & Soft-Knee Shoulder!)
         p.shader = RadialGradient(
             w * 0.78f, h * 0.22f, w * 0.08f,
             intArrayOf(Color.rgb(255, 252, 244), Color.rgb(255, 214, 145), Color.TRANSPARENT),
@@ -1859,15 +2060,14 @@ class GColorLabViewModel(application: Application) : AndroidViewModel(applicatio
         )
         canvas.drawCircle(w * 0.78f, h * 0.22f, w * 0.08f, p)
 
-        // Bottom 6-patch mini ColorChecker strip
         p.shader = null
         val patchColors = intArrayOf(
-            Color.rgb(194, 150, 130), // Light Skin
-            Color.rgb(115, 82, 68),   // Warm Tropical Skin
-            Color.rgb(87, 108, 67),   // Olive Foliage
-            Color.rgb(194, 54, 48),   // Primary Red
-            Color.rgb(231, 199, 31),  // Street Yellow
-            Color.rgb(46, 68, 156)    // Cobalt Blue
+            Color.rgb(194, 150, 130),
+            Color.rgb(115, 82, 68),
+            Color.rgb(87, 108, 67),
+            Color.rgb(194, 54, 48),
+            Color.rgb(231, 199, 31),
+            Color.rgb(46, 68, 156)
         )
         val pw = w / patchColors.size.toFloat()
         patchColors.forEachIndexed { idx, col ->

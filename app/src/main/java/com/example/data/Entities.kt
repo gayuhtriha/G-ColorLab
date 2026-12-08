@@ -82,7 +82,10 @@ data class TargetCameraDnaEntity(
     val sortOrder: Int = 0,
     val updatedAt: Long = System.currentTimeMillis(),
     // Scene-Normalization Regularization Lambda (Added in Schema v2 with safe default)
-    @ColumnInfo(defaultValue = "0.38") val regularizationLambda: Float = 0.38f
+    @ColumnInfo(defaultValue = "0.38") val regularizationLambda: Float = 0.38f,
+    // Custom Recipe Switch Persistence (Added in Schema v3 with safe defaults)
+    @ColumnInfo(defaultValue = "0") val savedOpticalFrameStamp: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val savedApplySignatureTaste: Boolean = false
 )
 
 @Keep
@@ -111,5 +114,9 @@ data class SavedEditEntity(
     val subLensLabel: String,
     val lightingLabel: String,
     val exifSummary: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // Non-Destructive Session Re-Open Metadata (Added in Schema v3 with safe defaults)
+    @ColumnInfo(defaultValue = "") val sourceInputUri: String = "",
+    @ColumnInfo(defaultValue = "") val targetProfileId: String = "",
+    @ColumnInfo(defaultValue = "") val slidersJson: String = ""
 )

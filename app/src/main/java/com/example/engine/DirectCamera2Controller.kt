@@ -21,7 +21,6 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
-import android.media.ExifInterface
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
@@ -32,6 +31,8 @@ import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import androidx.annotation.RequiresApi
+import androidx.exifinterface.media.ExifInterface
+import com.example.data.ExifAndVaultManager
 import com.example.model.CameraFlashMode
 import com.example.model.SubLensCategory
 import java.io.ByteArrayInputStream
@@ -299,7 +300,7 @@ object DirectCamera2Math {
 
     /**
      * Determines whether a sensor has a physically movable autofocus actuator.
-     * Fixed-focus sensors (such as POCO F6 `ID = "2"` 0.6x IMX355 and `ID = "1"` OV20B front camera)
+     * Fixed-focus sensors (such as OEM device `ID = "2"` 0.6x IMX355 and `ID = "1"` OV20B front camera)
      * report `minimumFocusDistanceDiopters <= 0f` or lack movable AF modes (`AUTO`, `CONTINUOUS_PICTURE`, `MACRO`).
      */
     fun shouldTriggerAfOnTap(
@@ -631,7 +632,7 @@ object DirectCamera2Math {
 /**
  * Production Native `android.hardware.camera2` Controller (`API 24–36`):
  * - Explicitly probes camera IDs `0..15` (`getCameraCharacteristics("0").."15"`) + `cameraIdList` + `physicalCameraIds`
- *   to unlock hidden OEM auxiliary sensors (such as POCO F6 / HyperOS `System ID = "2"` `0.6x` Ultra-Wide) directly.
+ *   to unlock hidden OEM auxiliary sensors (such as OEM device `System ID = "2"` `0.6x` Ultra-Wide) directly.
  * - Runs all camera state & `ImageReader` operations on a dedicated `HandlerThread("GColorLabCam2")`.
  * - Uses automatic `SENSOR_PIXEL_MODE = DEFAULT` pixel-binned JPEG sizes (`<= 4656px`, no 50MP toggle).
  * - Supports safe Locked-ISP (`EDGE_MODE_OFF` + `NOISE_REDUCTION_MODE_MINIMAL`/`FAST`), live `2x` in-sensor crop,
@@ -678,6 +679,9 @@ class DirectCamera2Controller(
 
     @Volatile
     private var currentFlashMode: CameraFlashMode = CameraFlashMode.OFF
+
+    @Volatile
+    private var currentAeAwbLocked: Boolean = false
 
     @Volatile
     private var activeFocusRect: MeteringRectangle? = null
@@ -993,6 +997,16 @@ class DirectCamera2Controller(
         cameraHandler.post { updateRepeatingPreviewInternal() }
     }
 
+    fun setAeAwbLock(locked: Boolean) {
+        currentAeAwbLocked = locked
+        cameraHandler.post {
+            if (locked) {
+                cancelFocusRunnable?.let { cameraHandler.removeCallbacks(it) }
+            }
+            updateRepeatingPreviewInternal()
+        }
+    }
+
     fun triggerTapToFocus(tapX: Float, tapY: Float, viewWidth: Int, viewHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0 || isReleased.get()) return
         cameraHandler.post {
@@ -1036,7 +1050,7 @@ class DirectCamera2Controller(
 
             try {
                 if (!spec.supportsMovableAf || spec.maxRegionsAf <= 0) {
-                    // Fixed-focus lens (e.g. POCO F6 0.6x IMX355 / Front OV20B):
+                    // Fixed-focus lens (e.g. OEM device 0.6x IMX355 / Front OV20B):
                     // Apply Tap-to-Expose (CONTROL_AE_REGIONS) ONLY; NEVER send CONTROL_AF_TRIGGER_START or AF_MODE_AUTO!
                     if (spec.maxRegionsAe > 0) {
                         updateRepeatingPreviewInternal()
@@ -1059,12 +1073,14 @@ class DirectCamera2Controller(
                 }
 
                 cancelFocusRunnable?.let { cameraHandler.removeCallbacks(it) }
-                val resetTask = Runnable {
-                    activeFocusRect = null
-                    updateRepeatingPreviewInternal()
+                if (!currentAeAwbLocked) {
+                    val resetTask = Runnable {
+                        activeFocusRect = null
+                        updateRepeatingPreviewInternal()
+                    }
+                    cancelFocusRunnable = resetTask
+                    cameraHandler.postDelayed(resetTask, 3200L)
                 }
-                cancelFocusRunnable = resetTask
-                cameraHandler.postDelayed(resetTask, 3200L)
             } catch (t: Throwable) {
                 Log.w(TAG, "Tap-to-focus/AE request ignored by HAL", t)
             }
@@ -1504,12 +1520,14 @@ class DirectCamera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         }
 
-        // EV Exposure Compensation
+        // EV Exposure Compensation & Manual Rangefinder AE/AWB Lock
         if (spec.aeCompMinIndex < spec.aeCompMaxIndex && spec.aeCompStepEv > 0f) {
             val compIdx = (currentEvStops / spec.aeCompStepEv).roundToInt()
                 .coerceIn(spec.aeCompMinIndex, spec.aeCompMaxIndex)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, compIdx)
         }
+        runCatching { builder.set(CaptureRequest.CONTROL_AE_LOCK, currentAeAwbLocked) }
+        runCatching { builder.set(CaptureRequest.CONTROL_AWB_LOCK, currentAeAwbLocked) }
 
         // 2x In-Sensor Crop / Zoom (`CONTROL_ZOOM_RATIO` on API 30+, `SCALER_CROP_REGION` below API 30)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && spec.supportsControlZoomRatio) {
@@ -1575,16 +1593,13 @@ class DirectCamera2Controller(
                     ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL
                 )
-                val isoTag = exif.getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0)
+                val isoTag = exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0)
                 if (isoTag > 0) realIso = isoTag
                 exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
-                    rawExpStr = exp
-                    exp.toDoubleOrNull()?.let { sec ->
-                        if (sec >= 1.0) {
-                            realShutter = String.format(Locale.US, "%.1fs", sec)
-                        } else if (sec > 0.0) {
-                            realShutter = "1/${(1.0 / sec).roundToInt().coerceAtLeast(1)}s"
-                        }
+                    val (canonSec, prettyShutter) = ExifAndVaultManager.formatShutterSpeedAttribute(exp, "1/160s")
+                    if (canonSec.isNotEmpty()) {
+                        rawExpStr = canonSec
+                        realShutter = prettyShutter
                     }
                 }
             }
@@ -1743,8 +1758,9 @@ class DirectCamera2Controller(
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.P)
     private object Api28Camera2Helper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.P)
         fun getPhysicalCameraIds(chars: CameraCharacteristics): Set<String> {
             return try {
                 chars.physicalCameraIds
@@ -1753,6 +1769,8 @@ class DirectCamera2Controller(
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.P)
         fun createSession(
             device: CameraDevice,
             surfaces: List<Surface>,
@@ -1781,8 +1799,9 @@ class DirectCamera2Controller(
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.R)
     private object Api30ZoomHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.R)
         fun readZoomRange(chars: CameraCharacteristics): Pair<Float, Float>? {
             return try {
                 val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return null
@@ -1792,6 +1811,8 @@ class DirectCamera2Controller(
             }
         }
 
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.R)
         fun applyControlZoomRatio(builder: CaptureRequest.Builder, zoom: Float) {
             try {
                 builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
@@ -1801,8 +1822,9 @@ class DirectCamera2Controller(
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.S)
     private object Api31SensorPixelModeHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.S)
         fun applyDefaultPixelModeSafely(builder: CaptureRequest.Builder) {
             try {
                 builder.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)

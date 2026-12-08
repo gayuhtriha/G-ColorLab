@@ -111,9 +111,6 @@ object CuratedCameraProfiles {
     }
 
     fun createInitialInternalSourceProfile(): SourceSensorDnaEntity {
-        val mfr = (Build.MANUFACTURER ?: "Android").replaceFirstChar { it.uppercase() }
-        val mdl = Build.MODEL ?: "Device"
-        val deviceLabel = "$mfr $mdl".trim()
         val chroma12 = BandHslShift.upgradeArrayTo12Bands(
             floatArrayOf(1.02f, 1.03f, 1.06f, 1.02f, 1.04f, 1.02f),
             1.0f
@@ -123,7 +120,7 @@ object CuratedCameraProfiles {
             0.0f
         )
         return SourceSensorDnaEntity(
-            profileName = "Kamera Internal G-ColorLab ($deviceLabel)",
+            profileName = "Kamera Internal G-ColorLab",
             pipelineType = PipelineSourceType.INTERNAL_LOCKED_CAMERA.name,
             exifSignatureKey = INTERNAL_PIPELINE_KEY,
             sampleCount = 0,
@@ -166,7 +163,7 @@ object CuratedCameraProfiles {
             0.0f
         )
         return SourceSensorDnaEntity(
-            profileName = "Kamera Bawaan $brand $model",
+            profileName = "Kamera Bawaan Perangkat Utama",
             pipelineType = PipelineSourceType.EXTERNAL_GALLERY_APP.name,
             exifSignatureKey = sig,
             sampleCount = 0,

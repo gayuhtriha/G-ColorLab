@@ -6,12 +6,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
+import androidx.exifinterface.media.ExifInterface
 import com.example.engine.UltraHdrGainmapHelper
 import com.example.model.ExifInspectionResult
 import com.example.model.LightingBucket
@@ -23,16 +23,15 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 object ExifAndVaultManager {
 
-    /**
-     * Deletes temporary files inside `context.cacheDir` older than [maxAgeMs] (default 24 hours)
-     * so leftover interrupted export/capture cache files never accumulate over years of usage.
-     */
+    private val exportFileCounter = AtomicInteger(0)
+
     fun cleanStaleCacheFiles(
         context: Context,
         maxAgeMs: Long = 24L * 60L * 60L * 1000L
@@ -54,12 +53,6 @@ object ExifAndVaultManager {
         }
     }
 
-    /**
-     * Universal Cross-Vendor Sub-Lens Router (Zero OEM/Model Hardcoding):
-     * Distinguishes ULTRA_WIDE, MAIN_WIDE, INSENSOR_CROP_2X, and OPTICAL_TELEPHOTO
-     * purely from physical focal length (mm), 35mm-equivalent focal length, f-number aperture,
-     * digital zoom ratio, pixel dimensions, and optional main-sensor baseline comparison.
-     */
     fun classifySubLens(
         focal35mm: Int,
         rawFocalMm: Float,
@@ -70,31 +63,21 @@ object ExifAndVaultManager {
         mainBaselineFNumber: Float? = null,
         digitalZoomRatio: Float = 1.0f
     ): SubLensCategory {
-        // 1. Ultra-Wide: 35mm equiv <= 20mm or very short physical focal length (< 2.85mm)
         if (focal35mm in 1..20 || (focal35mm <= 0 && rawFocalMm in 0.5f..2.85f)) {
             return SubLensCategory.ULTRA_WIDE
         }
-
-        // 1b. Explicit >= 1.75x Digital/In-Sensor Zoom Ratio on Main Wide sensor -> INSENSOR_CROP_2X!
         if (digitalZoomRatio >= 1.75f &&
             (focal35mm in 21..65 || (focal35mm <= 0 && (rawFocalMm <= 0f || rawFocalMm in 2.86f..8.6f)))
         ) {
             return SubLensCategory.INSENSOR_CROP_2X
         }
-
-        // 2. Main Wide (1x): 35mm equiv 21-41mm (or standard physical focal length when 35mm tag missing)
         if (focal35mm in 21..41 || (focal35mm <= 0 && (rawFocalMm <= 0f || rawFocalMm in 2.86f..8.4f))) {
             return SubLensCategory.MAIN_WIDE
         }
-
-        // 3. Long telephoto (> 65mm equiv) is always a dedicated optical/periscope telephoto module
         if (focal35mm > 65) {
             return SubLensCategory.OPTICAL_TELEPHOTO
         }
-
-        // 4. 2x Zone (42mm..65mm equiv): Mathematically distinguish In-Sensor Crop from Optical Telephoto
         if (focal35mm in 42..65) {
-            // Check A: Matches known 1x Main physical focal length & f-number -> In-Sensor Crop!
             if (mainBaselineFocalMm != null && mainBaselineFocalMm > 0f && rawFocalMm > 0f) {
                 val samePhysicalFocal = abs(rawFocalMm - mainBaselineFocalMm) <= 0.35f
                 val sameAperture = mainBaselineFNumber == null || mainBaselineFNumber <= 0f ||
@@ -103,33 +86,27 @@ object ExifAndVaultManager {
                     return SubLensCategory.INSENSOR_CROP_2X
                 }
             }
-
-            // Check B: Intrinsic optical ratio & fast main-sensor aperture geometry.
-            // Main 1x sensors have rawFocal in [4.0..8.5mm] and fast fNumber <= 2.0 (normal 1x ratio ~3.4..5.5).
-            // When cropped >= 1.75x in-sensor to 44-62mm equiv, focal35 / rawFocal jumps >= 6.8 while fNumber stays <= 2.0!
             if (rawFocalMm in 4.0f..8.5f && fNumber in 1.15f..2.0f) {
                 val equivRatio = focal35mm.toFloat() / rawFocalMm
                 if (equivRatio >= 6.8f) {
                     return SubLensCategory.INSENSOR_CROP_2X
                 }
             }
-
-            // Check C: Cropped resolution window (< 9.8MP) paired with fast main-sensor aperture (<= f/2.0)
             val totalPixels = imageWidthPx.toLong() * imageHeightPx.toLong()
             if (totalPixels in 1_000_000L..9_800_000L && fNumber in 1.15f..2.0f && rawFocalMm < 8.6f) {
                 return SubLensCategory.INSENSOR_CROP_2X
             }
-
-            // Check D: Missing physical focal length tag, fast main aperture, classic 45-56mm 2x crop tag
             if (rawFocalMm <= 0f && fNumber in 1.15f..2.0f && focal35mm in 45..56) {
                 return SubLensCategory.INSENSOR_CROP_2X
             }
         }
-
         return SubLensCategory.OPTICAL_TELEPHOTO
     }
 
-    private fun parseRationalOrFloatAttribute(raw: String?): Float? {
+    /**
+     * Parses both decimal floats (`"0.002"`, `"2.8"`) and EXIF rational fractions (`"1/500"`, `"28/10"`).
+     */
+    fun parseRationalOrFloatAttribute(raw: String?): Float? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         trimmed.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }?.let { return it }
@@ -145,9 +122,36 @@ object ExifAndVaultManager {
         return null
     }
 
+    /**
+     * Formats an EXIF `ExposureTime` attribute (either decimal `"0.002"` or rational `"1/500"` or `"10/2500"`)
+     * into `(canonicalDecimalSecondsString, humanReadableShutterLabel)`.
+     */
+    fun formatShutterSpeedAttribute(rawExp: String?, fallbackLabel: String = "1/125s"): Pair<String, String> {
+        val trimmed = rawExp?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "" to fallbackLabel
+        val sec = parseRationalOrFloatAttribute(trimmed)?.toDouble() ?: return "" to fallbackLabel
+        val canonicalSec = String.format(Locale.US, "%.6f", sec).trimEnd('0').trimEnd('.')
+        val label = when {
+            sec >= 1.0 -> {
+                if (abs(sec - sec.roundToInt()) < 0.05) "${sec.roundToInt()}s"
+                else String.format(Locale.US, "%.1fs", sec)
+            }
+            sec > 0.0 -> "1/${(1.0 / sec).roundToInt().coerceAtLeast(1)}s"
+            else -> fallbackLabel
+        }
+        return canonicalSec to label
+    }
+
+    fun buildUniqueMasterFileName(targetProfileName: String, nowMs: Long = System.currentTimeMillis()): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMs))
+        val seq = (exportFileCounter.incrementAndGet() and 0xFFFF)
+        val cleanProfile = targetProfileName.replace(Regex("[^A-Za-z0-9]+"), "_").trim('_').ifBlank { "Master" }
+        return String.format(Locale.US, "GColorLab_%s_%s_%03d.jpg", cleanProfile, stamp, seq % 1000)
+    }
+
     fun inspectUri(context: Context, uri: Uri, forceInternalPipeline: Boolean = false): ExifInspectionResult {
-        var make = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
-        var model = Build.MODEL
+        var make = (Build.MANUFACTURER ?: "Android").replaceFirstChar { it.uppercase() }
+        var model = Build.MODEL ?: "Device"
         var hasRawMakeOrModel = false
         var software = ""
         var userComment = ""
@@ -180,6 +184,10 @@ object ExifAndVaultManager {
                 val rawFocalDouble = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0)
                 if (rawFocalDouble > 0.0) {
                     rawFocalMm = rawFocalDouble.toFloat()
+                } else {
+                    parseRationalOrFloatAttribute(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))?.let {
+                        rawFocalMm = it
+                    }
                 }
 
                 parseRationalOrFloatAttribute(exif.getAttribute(ExifInterface.TAG_DIGITAL_ZOOM_RATIO))?.let { dz ->
@@ -200,20 +208,18 @@ object ExifAndVaultManager {
                     focal35 = (focal35 * digitalZoomRatio).roundToInt().coerceIn(45, 62)
                 }
 
-                exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toFloatOrNull()?.let { fNum = it }
-                val isoAttr = exif.getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0)
+                parseRationalOrFloatAttribute(exif.getAttribute(ExifInterface.TAG_F_NUMBER))?.let { parsedF ->
+                    fNum = parsedF.coerceIn(0.7f, 64f)
+                }
+
+                val isoAttr = exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0)
                 if (isoAttr > 0) iso = isoAttr
 
                 exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.let { rawExp ->
-                    rawExpStr = rawExp.trim()
-                    rawExp.toDoubleOrNull()?.let { sec ->
-                        expTime = if (sec >= 1.0) {
-                            "${sec}s"
-                        } else if (sec > 0.0) {
-                            "1/${(1.0 / sec).roundToInt()}s"
-                        } else {
-                            "1/125s"
-                        }
+                    val (canonSec, prettyLabel) = formatShutterSpeedAttribute(rawExp, "1/125s")
+                    if (canonSec.isNotEmpty()) {
+                        rawExpStr = canonSec
+                        expTime = prettyLabel
                     }
                 }
 
@@ -232,7 +238,6 @@ object ExifAndVaultManager {
                 }
             }
         } catch (_: Exception) {
-            // Keep clean fallbacks
         }
 
         val isInternal = forceInternalPipeline ||
@@ -364,11 +369,6 @@ object ExifAndVaultManager {
         }
     }
 
-    /**
-     * Saves Visual-Lossless Master JPEG (default 92% quality, ~2.4-3.2 MB with identical grain/acutance,
-     * configurable across 85% / 92% / 98%) to MediaStore Pictures/G-ColorLab, preserving photographic
-     * EXIF metadata and Display P3 ICC color profile (API 26+) with zero broad storage permissions.
-     */
     fun saveMasterJpegToGallery(
         context: Context,
         bitmap: Bitmap,
@@ -378,14 +378,14 @@ object ExifAndVaultManager {
         preferWideGamutP3: Boolean = false,
         jpegQuality: Int = com.example.model.ExportJpegQuality.IDEAL_92.quality
     ): Uri? {
+        var tempFile: File? = null
         return try {
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val cleanProfile = targetProfileName.replace(Regex("[^A-Za-z0-9]+"), "_")
-            val fileName = "GColorLab_${cleanProfile}_$stamp.jpg"
-
+            val fileName = buildUniqueMasterFileName(targetProfileName)
             val cacheBase = context.cacheDir.canonicalFile
-            val tempFile = File(cacheBase, fileName).canonicalFile
-            if (!tempFile.path.startsWith(cacheBase.path + File.separator)) {
+            val createdTemp = File.createTempFile("gclab_export_", ".jpg", cacheBase).canonicalFile
+            tempFile = createdTemp
+            if (!createdTemp.path.startsWith(cacheBase.path + File.separator)) {
+                createdTemp.delete()
                 return null
             }
 
@@ -396,13 +396,12 @@ object ExifAndVaultManager {
             }
 
             val clampedQuality = jpegQuality.coerceIn(70, 100)
-            FileOutputStream(tempFile).use { fos ->
+            FileOutputStream(createdTemp).use { fos ->
                 bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, clampedQuality, fos)
             }
 
-            // Preserve photographic EXIF tags safely on tempFile before streaming into MediaStore
             try {
-                val exif = ExifInterface(tempFile.absolutePath)
+                val exif = ExifInterface(createdTemp.absolutePath)
                 exif.setAttribute(ExifInterface.TAG_MAKE, exifInfo?.make ?: Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, exifInfo?.model ?: Build.MODEL)
                 exif.setAttribute(
@@ -425,10 +424,12 @@ object ExifAndVaultManager {
                         exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", info.fNumber))
                     }
                     if (info.rawExposureTimeSec.isNotBlank()) {
-                        exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, info.rawExposureTimeSec)
+                        parseRationalOrFloatAttribute(info.rawExposureTimeSec)?.let { sec ->
+                            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.6f", sec))
+                        }
                     }
                     if (info.iso > 0) {
-                        exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, info.iso.toString())
+                        exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, info.iso.toString())
                     }
                     if (info.rawFocalLengthMm > 0f) {
                         val num = (info.rawFocalLengthMm * 100f).roundToInt()
@@ -452,15 +453,12 @@ object ExifAndVaultManager {
                         )
                     }
                 }
-                // Explicitly lock TAG_ORIENTATION to ORIENTATION_NORMAL ("1") and upright pixel dimensions
-                // because pixels in bitmapToWrite have already been physically oriented, preventing double-rotation.
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
                 exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, bitmapToWrite.width.toString())
                 exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, bitmapToWrite.height.toString())
                 exif.setAttribute(ExifInterface.TAG_COLOR_SPACE, if (preferWideGamutP3) "65535" else "1")
                 exif.saveAttributes()
             } catch (_: Exception) {
-                // Non-fatal if device EXIF writer skips optional tag
             }
 
             val values = ContentValues().apply {
@@ -473,14 +471,10 @@ object ExifAndVaultManager {
             }
 
             val resolver = context.contentResolver
-            val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: run {
-                tempFile.delete()
-                return null
-            }
+            val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
             resolver.openOutputStream(outUri)?.use { out ->
-                tempFile.inputStream().use { input -> input.copyTo(out) }
+                createdTemp.inputStream().use { input -> input.copyTo(out) }
             }
-            tempFile.delete()
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val doneValues = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
@@ -489,10 +483,11 @@ object ExifAndVaultManager {
             outUri
         } catch (_: Exception) {
             null
+        } finally {
+            runCatching { tempFile?.delete() }
         }
     }
 
-    // --- Portable .gclab Lifelong Vault Backup / Restore (Backward compatible with gcolorlab_vault_v1) ---
     fun serializeVaultJson(
         sources: List<SourceSensorDnaEntity>,
         targets: List<TargetCameraDnaEntity>,
@@ -500,7 +495,7 @@ object ExifAndVaultManager {
     ): String {
         val root = JSONObject()
         root.put("format", "gcolorlab_vault_v1")
-        root.put("schemaRevision", 2)
+        root.put("schemaRevision", 3)
         root.put("exportedAt", System.currentTimeMillis())
 
         val srcArr = JSONArray()
@@ -576,6 +571,8 @@ object ExifAndVaultManager {
                     put("isCustomRecipe", t.isCustomRecipe)
                     put("savedSliderIntensity", t.savedSliderIntensity.toDouble())
                     put("savedSliderWarmth", t.savedSliderWarmth.toDouble())
+                    put("savedOpticalFrameStamp", t.savedOpticalFrameStamp)
+                    put("savedApplySignatureTaste", t.savedApplySignatureTaste)
                     put("aiOpticalNotes", t.aiOpticalNotes)
                     put("sortOrder", t.sortOrder)
                     put("regularizationLambda", t.regularizationLambda.toDouble())
@@ -602,17 +599,12 @@ object ExifAndVaultManager {
         return root.toString(2)
     }
 
-    // --- Pure Deterministic EXIF Software & SignatureKey Deduplication (Zero OEM Hardcoding) ---
     private val PAREN_OR_BRACKET_REGEX = Regex("\\([^)]*\\)|\\[[^]]*\\]")
-    // Matches dotted version numbers anywhere: "1.52.1", "v8.2", "9.2.14_V11.0", "3.4.1-rc2", "1.0.540104767zd"
     private val DOTTED_VERSION_REGEX = Regex("(?i)(?:\\bv?|_v?|(?<=[a-z]))\\d+(?:\\.\\d+)+[a-z0-9._\\-]*")
-    // Matches explicit version/release/build markers: "v8", "ver 2", "version 10", "r18", "rc2", "build 402", "beta3"
     private val EXPLICIT_VER_TOKEN_REGEX = Regex(
         "(?i)(?:\\b|_)(?:v|ver|version|rev|rel|r|rc|build|code|alpha|beta)[._\\-\\s]*\\d+[a-z0-9._\\-]*"
     )
-    // Matches trailing pure build integers after an alphabetic word: "OpenCamera 102" -> "OpenCamera"
     private val TRAILING_BUILD_NUM_REGEX = Regex("(?i)(?<=[a-z])\\s+\\d{2,}\\b")
-    // Structural OS/ROM firmware build-fingerprint patterns placed in TAG_SOFTWARE by stock camera HALs
     private val AOSP_BUILD_ID_REGEX = Regex("^[A-Z0-9]{2,6}\\d\\.\\d{5,}\\.\\d+[A-Z0-9._\\-]*$")
     private val ROM_BUILD_ID_REGEX = Regex("^(?:OS|V|RKQ|SKQ|TKQ|UKQ|VKQ)\\d+(?:\\.\\d+){2,}\\.[A-Z]{4,}[A-Z0-9._\\-]*$")
     private val BASEBAND_BUILD_REGEX = Regex("^[A-Z]\\d{3,4}[A-Z]{2,5}\\d[A-Z0-9]{3,}$")
@@ -626,12 +618,6 @@ object ExifAndVaultManager {
         return cleaned.ifBlank { "unknown" }
     }
 
-    /**
-     * Normalizes EXIF `Software` into a version-invariant 3rd-party app base slug (e.g.,
-     * `"OpenCamera 1.52.1"` & `"OpenCamera 1.53.0"` -> `"opencamera"`, `"ProShot v8.2"` -> `"proshot"`).
-     * Returns `null` when `rawSoftware` is empty or is a structural OS/firmware build ID so stock
-     * camera captures consistently map to `*_stock`.
-     */
     fun normalizeThirdPartySoftwareSlug(
         rawSoftware: String?,
         make: String = "",
@@ -640,7 +626,6 @@ object ExifAndVaultManager {
         val trimmed = rawSoftware?.trim().orEmpty()
         if (trimmed.isBlank()) return null
 
-        // Structural firmware/OS build fingerprint check (keeps stock camera unified across OTA updates)
         val upperNoSpace = trimmed.replace(" ", "")
         if (AOSP_BUILD_ID_REGEX.matches(upperNoSpace) ||
             ROM_BUILD_ID_REGEX.matches(upperNoSpace) ||
@@ -666,7 +651,6 @@ object ExifAndVaultManager {
             .take(24)
             .trim('_')
 
-        // Reject empty, pure-numeric, or bare hardware/OS echo strings
         if (slug.isBlank() ||
             slug.none { it in 'a'..'z' } ||
             slug == "android" ||
@@ -694,10 +678,9 @@ object ExifAndVaultManager {
     }
 
     /**
-     * Canonical Source Sensor DNA `signatureKey` generator:
-     * 1. Internal Locked-ISP Camera -> `"GCOLORLAB_LOCKED_ISP_V1"`
-     * 2. 3rd-Party Camera App -> `"<make>_<model>_3p_<app_base>"` (version-stripped)
-     * 3. Stock Device Camera -> `"<make>_<model>_stock"`
+     * Canonical Source Sensor DNA `signatureKey` generator.
+     * Preserves deterministic `signatureKey` for EXIF & `.gclab` deduplication while keeping
+     * user-visible UI labels clean and free of local smartphone hardware model codes.
      */
     fun buildSourceSignatureKey(
         make: String,
@@ -721,21 +704,25 @@ object ExifAndVaultManager {
             "${makeSlug}_${modelSlug}"
         }
 
+        val localDeviceModel = (Build.MODEL ?: "").trim()
+        val isLocalDevice = localDeviceModel.isNotEmpty() && model.trim().equals(localDeviceModel, ignoreCase = true)
+
         val appSlug = normalizeThirdPartySoftwareSlug(software, make, model)
         return if (appSlug != null) {
             val cleanAppLabel = extractCleanAppDisplayName(software, appSlug)
-            "${baseHwKey}_3p_${appSlug}" to "Kamera ($cleanAppLabel • ${model.trim()})"
+            val uiSuffix = if (isLocalDevice) "Perangkat Utama" else "Eksternal"
+            "${baseHwKey}_3p_${appSlug}" to "Kamera ($cleanAppLabel • $uiSuffix)"
         } else {
-            val cleanMake = make.trim().ifBlank { "Android" }
-            val cleanModel = model.trim().ifBlank { "Device" }
-            "${baseHwKey}_stock" to "Kamera Bawaan $cleanMake $cleanModel"
+            val uiLabel = if (isLocalDevice) {
+                "Kamera Bawaan Perangkat Utama"
+            } else {
+                val cleanMake = make.trim().ifBlank { "Perangkat" }
+                "Kamera Bawaan ($cleanMake)"
+            }
+            "${baseHwKey}_stock" to uiLabel
         }
     }
 
-    /**
-     * Normalizes imported or legacy `exifSignatureKey` strings so legacy `*_sw_<app_ver>` keys
-     * or versioned `*_3p_<app_ver>` keys seamlessly deduplicate into canonical `*_3p_<app_base>`.
-     */
     fun normalizeImportedSignatureKey(rawSig: String): String {
         val trimmed = rawSig.trim().take(120)
         if (trimmed.isBlank()) return ""
@@ -776,19 +763,20 @@ object ExifAndVaultManager {
         return lower.replace(Regex("[^a-z0-9_]+"), "_").trim('_')
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
     private object Api26DecodeColorSpaceHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.O)
         fun applyPreferredP3(opts: BitmapFactory.Options) {
             try {
                 opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
             } catch (_: Throwable) {
-                // Fallback to default sRGB
             }
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.Q)
     private object Api29SetColorSpaceHelper {
+        @JvmStatic
+        @RequiresApi(Build.VERSION_CODES.Q)
         fun ensureDisplayP3Tag(bitmap: Bitmap): Bitmap {
             return try {
                 val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)

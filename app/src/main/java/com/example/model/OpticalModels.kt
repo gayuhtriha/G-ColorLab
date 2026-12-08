@@ -1,6 +1,7 @@
 package com.example.model
 
 import androidx.annotation.Keep
+import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.cos
 
@@ -125,6 +126,21 @@ enum class ExportJpegQuality(
 }
 
 @Keep
+enum class LutExportMode(
+    val shortLabel: String,
+    val description: String
+) {
+    PURE_TARGET_D65(
+        shortLabel = "Universal D65 Murni",
+        description = "Mengekspor karakter murni kamera/film tanpa kompensasi sensor HP (ideal untuk DaVinci/Premiere/Lightroom lintas kamera)."
+    ),
+    COUPLED_SOURCE_DNA(
+        shortLabel = "Coupled Sensor DNA",
+        description = "Menyertakan netralisasi global Sensor DNA aktif (ideal untuk rekaman video dari perangkat utama Anda)."
+    )
+}
+
+@Keep
 enum class CameraFlashMode(val label: String) {
     OFF("OFF"),
     AUTO("AUTO"),
@@ -137,13 +153,6 @@ enum class CameraFlashMode(val label: String) {
     }
 }
 
-/**
- * 12-band cosine spectral chromaticity shifts (30° centers: 0°, 30°, 60°, ..., 330°)
- * applied separately to Shadow, Midtone, and Highlight luminance zones for 3D Color Cross-Talk.
- * Automatically upgrades legacy 6-band arrays via smooth circular cosine interpolation so
- * built-in profiles and legacy .gclab vaults remain 100% compatible while separating
- * Leica vermilion (~28°) and yellow-amber (~75°) cleanly from human skin (~48°-58°).
- */
 @Keep
 data class BandHslShift(
     val hueDeg: FloatArray = FloatArray(SPECTRAL_BAND_COUNT),
@@ -183,7 +192,6 @@ data class BandHslShift(
     }
 
     companion object {
-        // Legacy 6-band centers: Red(25°), Yellow(85°), Green(142°), Cyan(198°), Blue(258°), Magenta(322°)
         private val LEGACY_6_CENTERS = floatArrayOf(25f, 85f, 142f, 198f, 258f, 322f)
 
         fun upgradeArrayTo12Bands(src: FloatArray, defaultVal: Float): FloatArray {
@@ -198,10 +206,9 @@ data class BandHslShift(
         }
 
         private fun interpolateFromLegacy6(angleDeg: Float, values6: FloatArray): Float {
-            // Locate bracketing interval [c0, c1] around the 360° hue circle
             var idx0 = 5
             var idx1 = 0
-            var span = (360f - LEGACY_6_CENTERS[5]) + LEGACY_6_CENTERS[0] // 38°+25° = 63°
+            var span = (360f - LEGACY_6_CENTERS[5]) + LEGACY_6_CENTERS[0]
             var offset = if (angleDeg >= LEGACY_6_CENTERS[5]) {
                 angleDeg - LEGACY_6_CENTERS[5]
             } else {
@@ -239,7 +246,49 @@ data class EditSliders(
     val isMonochromeOverride: Boolean = false,
     val opticalFrameStamp: Boolean = false,
     val applySignatureTaste: Boolean = false
-)
+) {
+    fun toJsonString(): String {
+        return JSONObject().apply {
+            put("intensity", intensity.toDouble())
+            put("opticalPopDeDigitalize", opticalPopDeDigitalize.toDouble())
+            put("skinToneLock", skinToneLock.toDouble())
+            put("microTextureGrain", microTextureGrain.toDouble())
+            put("emulsionHalation", emulsionHalation.toDouble())
+            put("warmthBias", warmthBias.toDouble())
+            put("lensFalloff", lensFalloff.toDouble())
+            put("isMonochromeOverride", isMonochromeOverride)
+            put("opticalFrameStamp", opticalFrameStamp)
+            put("applySignatureTaste", applySignatureTaste)
+        }.toString()
+    }
+
+    companion object {
+        fun fromJsonOrNull(raw: String?): EditSliders? {
+            if (raw.isNullOrBlank()) return null
+            return try {
+                val o = JSONObject(raw)
+                fun f(key: String, def: Float, lo: Float, hi: Float): Float {
+                    val v = o.optDouble(key, def.toDouble())
+                    return if (v.isFinite()) v.toFloat().coerceIn(lo, hi) else def
+                }
+                EditSliders(
+                    intensity = f("intensity", 1.0f, 0f, 1.35f),
+                    opticalPopDeDigitalize = f("opticalPopDeDigitalize", 0.72f, 0f, 1f),
+                    skinToneLock = f("skinToneLock", 0.85f, 0f, 1f),
+                    microTextureGrain = f("microTextureGrain", 0.42f, 0f, 1f),
+                    emulsionHalation = f("emulsionHalation", 0.32f, 0f, 1f),
+                    warmthBias = f("warmthBias", 0.0f, -0.5f, 0.5f),
+                    lensFalloff = f("lensFalloff", 0.38f, 0f, 0.90f),
+                    isMonochromeOverride = o.optBoolean("isMonochromeOverride", false),
+                    opticalFrameStamp = o.optBoolean("opticalFrameStamp", false),
+                    applySignatureTaste = o.optBoolean("applySignatureTaste", false)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
 
 @Keep
 data class ExifInspectionResult(
